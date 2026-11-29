@@ -22,6 +22,7 @@ data/
 *.db-wal
 .models_cache.json
 .optimizer_state.json
+.optimizer_state.*.json
 .mobile_sessions.json
 _active_role_state.json
 _active_tunnel_url.txt

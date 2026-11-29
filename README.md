@@ -13,16 +13,17 @@ Double-click `qidong.bat`, then walk through a 5-step interactive menu (Model �
 
 | Module | Capabilities |
 | :--- | :--- |
-| **Auto Engine & CUDA Fetcher** | `llama_fetcher.py` auto-detects CPU architecture (`x64`/`arm64`), GPU vendor (NVIDIA Compute Capability & driver CUDA version via `nvidia-smi`, AMD/Intel/Qualcomm Vulkan, or CPU), downloads matching `llama-server` + `cudart-llama-bin-*` zips from `ggml-org/llama.cpp` Releases, verifies SHA-256, supports resume/retry, and handles zip-slip-safe installation |
+| **Auto Engine & CUDA Fetcher** | `llama_fetcher.py` auto-detects CPU architecture (`x64`/`arm64`), GPU vendor (NVIDIA Compute Capability & driver CUDA version via `nvidia-smi`, AMD/Intel/Qualcomm Vulkan, or CPU), downloads matching `llama-server` + `cudart-llama-bin-*` zips from `ggml-org/llama.cpp` Releases (supporting direct `--tag` and `nightly-tag.txt` lookup), verifies SHA-256, supports resume/retry, and handles zip-slip-safe installation |
 | **Built-in GGUF Model Downloader** | `model_fetcher.py` (`[D]` in menu) downloads `.gguf` models directly into `models/` using stdlib only — supports curated starter models, any Hugging Face repo ID (live file tree listing), multi-part split GGUFs, direct URLs, and one-key switching between **Global (`huggingface.co`)** and **Mainland China (`hf-mirror.com`)** |
-| **Cross-Drive Model Manager** | `model_manager.py` scans `models/` plus any external folders in `model_dirs.txt` (zero-copy across HDDs/SSDs/partitions, tagged `[Local]` / `[Drive X]`); automatically merges multi-part split GGUFs (`*-00001-of-0000N.gguf`) into one entry with true combined size; smartly matches `*mmproj*.gguf` vision projectors without pairing unrelated models |
+| **Cross-Drive & Subfolder Model Manager** | `model_manager.py` scans `models/` and `model_dirs.txt` folders **plus 1-level subfolders** (zero-copy across drives, tagged `[Local]` / `[Drive X]`); automatically merges multi-part split GGUFs (`*-00001-of-0000N.gguf`); smartly matches `*mmproj*.gguf` vision projectors; includes dedicated `-cmoe --moe-cache-mib -lm mmap -lzm on` scheduling for giant MoE+PLE architectures (`qwen4exp`/`qwen3next`) |
+| **Dynamic Hybrid CPU P/E-Core Policy** | `ai_cpu_policy.py` automatically detects hybrid Intel P-cores + E-cores (or uniform AMD/Intel CPUs) via Win32 `GetLogicalProcessorInformationEx`: pins inference 1-thread-per-physical-P-core, guides foreground desktop apps onto E-cores while running, and restores every modified thread via a crash-safe SQLite undo journal |
 | **Real Multi-Vendor GPU & CPU Detection** | Reads real VRAM for NVIDIA (`nvidia-smi`), AMD & Intel GPUs (Windows Display Adapter 64-bit registry), and cleanly switches to safe CPU-only Pure RAM mode (`-ngl 0`) when no dedicated GPU is present |
-| **VRAM & RAM Optimization** | `memory_optimizer.py` pauses Wallpaper Engine (with an independent background guardian that restores wallpaper even on `Ctrl+C` or closing the window), trims process working sets, triggers CUDA VRAM pulse on NVIDIA GPUs, and supports user-editable `cleanup_apps.txt` for Mode `[2]` |
-| **5 Dynamic Execution Strategies** | Computes live `-ngl` GPU layers, `-nkvo` KV placement, and safe `-c` context size at every launch: Full-Speed VRAM / VRAM Model + RAM KV (`-nkvo`) / Balanced / Custom VRAM Cap / Pure RAM |
+| **PID-Isolated Cleanup & Game Exemption** | `memory_optimizer.py` uses per-window `.optimizer_state.<pid>.json` (zero blind global `taskkill`, port `8080`/`8081` conflict guard); pauses Wallpaper Engine with detached guardian restore; detects foreground Steam / Windows games and offers one-key exemption; closes configured apps in `cleanup_apps.txt` (Mode `[2]`) and **automatically relaunches closed standalone apps on exit** |
+| **5 Dynamic Strategies + Parallel Slots** | Computes live `-ngl` GPU layers, `-nkvo` KV placement, and safe `-c` context size at every launch; supports **1–4 parallel generation slots (`-np`)** and `--jinja` template handling |
 | **Chat Template Adaptation** | Uses `_active_template.jinja` for Qwen-family models and automatically switches to built-in GGUF chat templates for other architectures (Llama / Gemma / Mistral / DeepSeek, etc.) |
 | **Dual Role Management** | Interactive CLI manager (`[M]`) and live Web UI Role Switcher modal: search, expand full prompt, create, edit, delete, hot-switch, **Native Default (No Role)**, and **Temporary Custom Role** |
 | **Web, Mobile & OpenAI API Hub** | `server_core.py` provides Desktop UI (`/`), responsive Mobile Workstation (`/mobile`), OpenAI-compatible API (`/v1`), SQLite WAL chat history, burn-after-reading share links (`/share/{token}`), and optional lightweight **Access Token** protection |
-| **Optional Regional Remote Access** | `remote_access.py` (`[R]` in menu) detects LAN / Tailscale / EasyTier / ZeroTier endpoints and optionally installs/fetches region-appropriate external remote-access tools |
+| **Regional Remote Access & Launch-With-Tunnel** | `remote_access.py` (`[R]` in menu) detects LAN / Tailscale / EasyTier / ZeroTier endpoints, optionally fetches region-appropriate tools, can **launch Cloudflare Quick Tunnel together with the model** (`launch-model`), and automatically bypasses Clash/TUN Fake-IP (`198.18.0.0/15`) via the active physical NIC over HTTP/2 |
 
 ---
 
@@ -106,13 +107,16 @@ python remote_access.py tunnel                # Launch Cloudflare Quick Tunnel (
 
 ---
 
-## 5-Step Launcher Flow & Web Endpoints
+## Launcher Flow & Web Endpoints
 
 1. **Select Model**: Pick model index, `F` (Engine/CUDA), `D` (Download Models), `R` (Remote Access/Token), `I` (Install Python Deps), or `0` (Exit).
-2. **VRAM/RAM Optimization**: `[1]` Fast Deep Cleanup / `[2]` Aggressive Cleanup (reads `cleanup_apps.txt`) / `[3]` Gentle RAM Trim / `[4]` Skip.
-3. **Execution Strategy**: `[1]` Full-Speed VRAM / `[2]` VRAM Model + RAM KV (`-nkvo`) / `[3]` Balanced / `[4]` Custom VRAM Cap / `[5]` Pure RAM (CPU-only PCs automatically fall back safely to `-ngl 0`).
+2. **VRAM/RAM Optimization**: `[1]` Fast Deep Cleanup / `[2]` Aggressive Cleanup (reads `cleanup_apps.txt` & auto-relaunches closed standalone apps on exit) / `[3]` Gentle RAM Trim / `[4]` Skip. If an active foreground game is detected, offers one-key game exemption.
+3. **Execution Strategy**: `[1]` Full-Speed VRAM / MoE+PLE Hybrid / `[2]` VRAM Model + RAM KV (`-nkvo`) / `[3]` Balanced / `[4]` Custom VRAM Cap / `[5]` Pure RAM (CPU-only PCs automatically fall back safely to `-ngl 0`).
 4. **Role Preset**: Choose preset from `role_setting.txt`, `N` (Native Default / No Role), `E` (Temporary Custom Role), or `M` (Role Manager).
-5. **Max Output Length**: `1500` / `3000` / `7500` / `12000` / `-1` (unlimited) or any custom integer.
+5. **Max Output Length, Parallel Slots & Access Mode**:
+   - Length: `1500` / `3000` / `7500` / `12000` / `-1` (Unlimited, default — recommended for thinking models) or custom integer.
+   - Parallel Slots (`-np`): `1`, `2`, `3`, or `4` concurrent streams.
+   - Access Mode: `[1]` Local / LAN (default) or `[2]` Launch together with Cloudflare Quick Tunnel (`[R]` to configure).
 
 | Endpoint | URL |
 | :--- | :--- |
@@ -129,11 +133,12 @@ python remote_access.py tunnel                # Launch Cloudflare Quick Tunnel (
 
 ```text
 ├── qidong.bat               # Main Windows launcher (ASCII/UTF-8, chcp 65001)
+├── ai_cpu_policy.py         # Dynamic Hybrid CPU P-core / E-core affinity scheduler & SQLite undo journal
 ├── llama_fetcher.py         # Auto hardware detector & llama.cpp + CUDA runtime downloader
 ├── model_fetcher.py         # Optional GGUF downloader (Hugging Face / hf-mirror / direct URL)
-├── remote_access.py         # Optional regional remote-access installer & Access Token helper
-├── model_manager.py         # Multi-drive GGUF scanner, split-GGUF merger, mmproj matcher & VRAM/RAM planner
-├── memory_optimizer.py      # VRAM/RAM release & Wallpaper Engine guardian
+├── remote_access.py         # Optional regional remote-access installer, tunnel-with-model & Access Token helper
+├── model_manager.py         # Multi-drive + subfolder GGUF scanner, split-GGUF merger, MoE+PLE & mmproj planner
+├── memory_optimizer.py      # PID-isolated VRAM/RAM cleanup, foreground game exemption & auto-restore guardian
 ├── role_manager.py          # CLI & Web UI role preset manager + Jinja template sync
 ├── server_core.py           # FastAPI Web & API Hub, optional auth middleware, /mobile UI & reverse proxy
 ├── db_manager.py            # SQLite WAL conversation store & burn-after-reading share links

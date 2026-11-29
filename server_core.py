@@ -1229,51 +1229,16 @@ async def catch_all_proxy(request: Request, full_path: str):
             await client.close()
         return JSONResponse({"status": "loading", "error": f"Proxy to llama-server: {e}"}, status_code=503)
 
-async def _backend_monitor_task():
-    was_healthy = False
-    while True:
-        await asyncio.sleep(2.0)
-        try:
-            timeout = aiohttp.ClientTimeout(total=1.5)
-            async with aiohttp.ClientSession(timeout=timeout) as s:
-                async with s.get(f"{LLAMA_BACKEND_URL}/health") as r:
-                    if r.status == 200:
-                        was_healthy = True
-                    else:
-                        if was_healthy:
-                            # llama-server crashed or stopped
-                            was_healthy = False
-                            try:
-                                import memory_optimizer
-                                memory_optimizer.restore()
-                            except Exception:
-                                pass
-        except Exception:
-            if was_healthy:
-                was_healthy = False
-                try:
-                    import memory_optimizer
-                    memory_optimizer.restore()
-                except Exception:
-                    pass
-
-def _cleanup_on_shutdown():
-    try:
-        import memory_optimizer
-        memory_optimizer.restore()
-    except Exception:
-        pass
-
-import atexit
-atexit.register(_cleanup_on_shutdown)
-
+# Resource restoration (dynamic wallpaper & closed background apps) and child process
+# cleanup are managed centrally by qidong.bat and the per-PID memory_optimizer.py
+# guardian to prevent duplicate or cross-session triggers.
 @app.on_event("startup")
 async def on_startup():
-    asyncio.create_task(_backend_monitor_task())
+    pass
 
 @app.on_event("shutdown")
 async def on_shutdown():
-    _cleanup_on_shutdown()
+    pass
 
 def run():
     uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT, log_level="warning")

@@ -4,10 +4,12 @@
 # Used ONLY when you choose Mode [2] "Aggressive Extreme Cleanup"
 # in memory_optimizer.py.
 #
-# - Put one Windows process image name (.exe) per line.
+# - Put one Windows process image name (.exe) or wildcard per line.
+# - Only processes already running before optimization are cleaned.
+# - Standalone apps closed in this run are automatically relaunched
+#   when your model session exits (helper sub-processes like
+#   steamwebhelper.exe are skipped from relaunch).
 # - Lines starting with # are comments and ignored.
-# - Uncomment or add only non-essential background apps you are okay
-#   with closing before loading a large LLM.
 # ====================================================================
 
 steamwebhelper.exe
@@ -16,6 +18,11 @@ steamwebhelper.exe
 # EpicWebHelper.exe
 # Discord.exe
 # Spotify.exe
+
+# Optional browser background processes (Edge only relaunches if it had open windows):
+# msedge.exe
+# chrome.exe
+# quark.exe
 
 # Optional regional / cloud drive background helpers:
 # BaiduNetdiskUnite.exe

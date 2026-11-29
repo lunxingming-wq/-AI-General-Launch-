@@ -13,21 +13,26 @@ Completely optional: local PC & home LAN work out of the box without running thi
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import platform
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import zipfile
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 TOOLS_DIR = os.path.join(BASE_DIR, "tools")
 TOKEN_FILE = os.path.join(BASE_DIR, ".access_token")
 USER_AGENT = "qidong-remote-helper/1.0"
@@ -432,17 +437,46 @@ def cmd_token(args):
     return EXIT_OK
 
 
-def cmd_tunnel(args):
+def tunnel_transport_args():
+    """Bypass Clash/TUN Fake-IP (198.18.0.0/15) by binding cloudflared to the active physical NIC over HTTP/2."""
+    if sys.platform != "win32":
+        return []
+    try:
+        edge = socket.gethostbyname("region1.v2.argotunnel.com")
+        if ipaddress.ip_address(edge) not in ipaddress.ip_network("198.18.0.0/15"):
+            return []
+        command = (
+            "$physical = (Get-NetAdapter -Physical | Where-Object Status -eq 'Up').ifIndex; "
+            "$nic = Get-NetIPConfiguration | Where-Object { "
+            "$_.InterfaceIndex -in $physical -and $_.IPv4DefaultGateway } | "
+            "Sort-Object { $_.NetIPv4Interface.InterfaceMetric } | Select-Object -First 1; "
+            "$nic.IPv4Address.IPAddress | Select-Object -First 1"
+        )
+        ip = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW, timeout=15
+        ).decode("ascii").strip()
+        bind_ip = str(ipaddress.IPv4Address(ip))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    out("TUN Fake-IP detected; binding Cloudflare Tunnel to physical NIC %s over HTTP/2." % bind_ip)
+    return [
+        "--protocol", "http2", "--edge-bind-address", bind_ip,
+        "--edge", "198.41.192.167:7844", "--edge", "198.41.200.13:7844",
+    ]
+
+
+def prepare_tunnel(mirror):
     cf = find_cloudflared()
     if not cf:
         out("cloudflared.exe is not installed yet.")
         if confirm("Download portable cloudflared.exe now?"):
-            rc = install_cloudflared(args.mirror)
+            rc = install_cloudflared(mirror)
             if rc != EXIT_OK:
-                return rc
+                return None
             cf = find_cloudflared()
         else:
-            return EXIT_CANCEL
+            return None
     tok, _ = get_configured_token()
     if not tok:
         out("\n[WARNING] Access Token is currently DISABLED!")
@@ -450,10 +484,74 @@ def cmd_tunnel(args):
         if confirm("Generate & enable an Access Token right now before starting the tunnel?", default=True):
             cmd_token(argparse.Namespace(action="gen", value=None))
     out("\nStarting Cloudflare Quick Tunnel -> http://127.0.0.1:8080 (Press Ctrl+C to stop)...")
+    return [cf, "tunnel", *tunnel_transport_args(), "--url", "http://127.0.0.1:8080"]
+
+
+def start_tunnel(command):
+    from network_helper import get_all_network_endpoints, service_address_lines
+    process = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+    )
+
+    def show_addresses():
+        public_url = None
+        registered = False
+        displayed = False
+        with process.stdout as stream:
+            for line in stream:
+                out(line.rstrip())
+                if displayed:
+                    continue
+                match = re.search(r"https://([a-z0-9-]+)\.trycloudflare\.com\b", line, re.I)
+                if match and match.group(1).lower() not in ("api", "www"):
+                    public_url = match.group()
+                registered |= "Registered tunnel connection" in line
+                if registered and public_url:
+                    displayed = True
+                    lines = service_address_lines(get_all_network_endpoints(), public_url)
+                    out("\n" + "\n".join(lines) + "\n")
+
+    reader = threading.Thread(target=show_addresses, daemon=True)
+    reader.start()
+    return process, reader
+
+
+def cmd_tunnel(args):
+    command = prepare_tunnel(args.mirror)
+    if not command:
+        return EXIT_CANCEL
+    process, reader = start_tunnel(command)
     try:
-        return subprocess.run([cf, "tunnel", "--url", "http://127.0.0.1:8080"]).returncode
+        return process.wait()
     except KeyboardInterrupt:
         return EXIT_OK
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait()
+        reader.join()
+
+
+def launch_model(engine_args):
+    from ai_cpu_policy import run
+    tunnel = None
+    reader = None
+    try:
+        try:
+            command = prepare_tunnel(os.environ.get("LLAMA_FETCH_MIRROR"))
+            if command:
+                tunnel, reader = start_tunnel(command)
+        except (OSError, RuntimeError) as exc:
+            out("Tunnel startup failed; continuing with local model launch. (%s)" % exc)
+        return run(engine_args)
+    finally:
+        if tunnel is not None:
+            if tunnel.poll() is None:
+                tunnel.terminate()
+            tunnel.wait()
+            if reader is not None:
+                reader.join()
 
 
 def cmd_menu(args):
@@ -465,7 +563,7 @@ def cmd_menu(args):
         out("  [3] No-App Quick HTTPS URL  : Auto-Download Portable Cloudflare Tunnel")
         out("  [4] Cross-Region Alternative: Install / Setup ZeroTier")
         out("  [5] Optional Access Token   : Generate / Set / Disable Remote Auth")
-        out("  [6] Launch Cloudflare Quick Tunnel (requires qidong running on 8080)")
+        out("  [6] Launch Cloudflare Quick Tunnel with model" if getattr(args, "select_for_launch", False) else "  [6] Launch Cloudflare Quick Tunnel (requires qidong running on 8080)")
         out("  [7] View Regional Software Guide")
         out("  [M] Set GitHub Download Mirror (current: %s)" % (mirror or "Direct GitHub"))
         out("  [0] Back")
@@ -509,6 +607,8 @@ def cmd_menu(args):
                 elif sub == "D":
                     cmd_token(argparse.Namespace(action="clear", value=None))
             elif ch == "6":
+                if getattr(args, "select_for_launch", False):
+                    return 6
                 cmd_tunnel(argparse.Namespace(mirror=mirror))
             elif ch == "7":
                 print_regional_guide()
@@ -553,6 +653,7 @@ def build_parser():
         sp.add_argument("-y", "--yes", action="store_true", help="skip confirmations")
 
     sp_m = sub.add_parser("menu", help="interactive remote access & security menu")
+    sp_m.add_argument("--select-for-launch", action="store_true")
     common(sp_m)
 
     sp_s = sub.add_parser("status", help="show detected remote tools, IPs and token status")
@@ -574,6 +675,9 @@ def build_parser():
 
 def main(argv=None):
     global _ASSUME_YES
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["launch-model"]:
+        return launch_model(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:

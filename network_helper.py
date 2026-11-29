@@ -142,6 +142,27 @@ def _bat_write(text: str) -> None:
             pass
 
 
+def service_address_lines(ep, public_url=None):
+    lines = [
+        "[Service Endpoints (Web UI & OpenAI API)]",
+        " * Local PC Web UI       : http://127.0.0.1:8080",
+        f" * LAN (Phone / Tablet)  : http://{ep['lan']}:8080",
+    ]
+    if ep.get("tailscale"):
+        lines.append(f" * Tailscale Remote      : http://{ep['tailscale']}:8080")
+    if ep.get("easytier"):
+        lines.append(f" * EasyTier Remote       : http://{ep['easytier']}:8080")
+    if ep.get("zerotier"):
+        lines.append(f" * ZeroTier Remote       : http://{ep['zerotier']}:8080")
+    if public_url:
+        lines.append(f" * Cloudflare Public URL : {public_url}")
+    lines.append(" * OpenAI-Compatible API : http://127.0.0.1:8080/v1")
+    token_active = bool((os.environ.get("WEB_ACCESS_TOKEN") or "").strip()) or os.path.exists(os.path.join(TARGET_DIR, ".access_token"))
+    if token_active:
+        lines.append(" * Remote Auth Protection: ENABLED (localhost stays password-free)")
+    return lines
+
+
 def print_endpoints():
     ep = get_all_network_endpoints()
 

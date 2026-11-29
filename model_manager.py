@@ -419,10 +419,24 @@ def scan_models():
     for dir_info in configured_dirs:
         dir_path = dir_info["path"]
         tag = dir_info["tag"]
+
+        def _iter_gguf_entries(root_dir):
+            try:
+                for e in os.scandir(root_dir):
+                    if e.is_file() and e.name.lower().endswith(".gguf") and "mmproj" not in e.name.lower():
+                        yield e
+                    elif e.is_dir() and not e.name.startswith("."):
+                        try:
+                            for sub in os.scandir(e.path):
+                                if sub.is_file() and sub.name.lower().endswith(".gguf") and "mmproj" not in sub.name.lower():
+                                    yield sub
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
         try:
-            for entry in os.scandir(dir_path):
-                if not (entry.is_file() and entry.name.lower().endswith(".gguf") and "mmproj" not in entry.name.lower()):
-                    continue
+            for entry in _iter_gguf_entries(dir_path):
                 split_m = SPLIT_GGUF_RE.match(entry.name)
                 if split_m and int(split_m.group("part")) > 1:
                     continue
@@ -539,10 +553,14 @@ def calc_strategy(filepath, choice, is_oversized, target_vram=None, opt_choice="
         print(f"[WARNING] calc_strategy: cannot read model size ({filepath}): {e}", file=sys.stderr)
         size_gb = 5.0
 
-    blocks = read_gguf_blocks(filepath)
+    blocks, arch = read_gguf_blocks_and_arch(filepath)
     if blocks <= 0:
         blocks = 40
     gb_per_layer = max(0.05, size_gb / blocks)
+    fname_low = os.path.basename(filepath).lower()
+    is_giant_moe_ple = (arch in ("qwen4exp", "qwen3next")) or (
+        size_gb >= 40.0 and ("flash-next" in fname_low or "qwen3.8" in fname_low)
+    )
 
     opt = str(opt_choice).strip() if opt_choice else "1"
 
@@ -563,6 +581,85 @@ def calc_strategy(filepath, choice, is_oversized, target_vram=None, opt_choice="
         gpu_total_budget = round(max(0.5, total_vram - max(1.5, used_vram)), 1) if total_vram > 0.5 else 0.0
         avail_ram_budget = round(max(3.0, avail_ram - 3.0), 1)
         opt_label = "As-Is (Unoptimized)"
+
+    # Dedicated scheduling for giant MoE+PLE architectures (e.g., qwen4exp / qwen3next)
+    if is_giant_moe_ple:
+        sampling = "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0"
+        is_swift = "swift" in fname_low
+        base_nonexp_vram = 4.9 if is_swift else 5.2
+        max_moe_cache = 3584 if is_swift else 3072
+        if total_vram <= 0.5 or str(choice) == "5":
+            ngl = 0
+            ctx = 16384
+            applied_vram = 0.0
+            model_vram_est = 0.0
+            remain_layers = blocks
+            flags = f"-lm mmap -lzm on -ctk q8_0 -ctv q8_0 {sampling}"
+            mode = f"MoE+PLE Pure RAM ({ctx} ctx - SSD mmap - {opt_label})"
+        elif str(choice) == "1":
+            ngl = 99
+            moe_cache = min(max_moe_cache, max(1024, int(max(1.0, gpu_total_budget - (5.6 if is_swift else 6.0)) * 1024)))
+            if total_vram >= 11.9 and "flash-next" in fname_low and "ud-iq1_s" in fname_low:
+                extra_cache = max(0, int((free_vram - 10.0) * 1024))
+                moe_cache = min(4096, moe_cache + extra_cache)
+                if os.environ.get("QIDONG_EXPERT_MIB") == "4096":
+                    moe_cache = 4096
+            ctx = 32768 if gpu_total_budget >= 8.5 else 16384
+            model_vram_est = round(min(total_vram, base_nonexp_vram + moe_cache / 1024.0), 1)
+            applied_vram = round(min(total_vram, model_vram_est + 1.0), 1)
+            remain_layers = 0
+            flags = f"-cmoe --moe-cache-mib {moe_cache} -lm mmap -lzm on -ctk q8_0 -ctv q8_0 {sampling}"
+            mode = f"MoE+PLE Hybrid ({ctx} ctx - {moe_cache}M MoE Cache - SSD mmap - {opt_label})"
+        elif str(choice) == "2":
+            ngl = 99
+            moe_cache = min(max_moe_cache, max(1024, int(max(1.0, gpu_total_budget - (5.2 if is_swift else 5.5)) * 1024)))
+            ctx = 49152 if avail_ram_budget >= 18.0 else 32768
+            model_vram_est = round(min(total_vram, base_nonexp_vram + moe_cache / 1024.0), 1)
+            applied_vram = round(min(total_vram, model_vram_est + 0.5), 1)
+            remain_layers = 0
+            flags = f"-cmoe --moe-cache-mib {moe_cache} -lm mmap -lzm on -nkvo -ctk q8_0 -ctv q8_0 {sampling}"
+            mode = f"MoE+PLE Long Context ({ctx} ctx - KV in RAM - SSD mmap - {opt_label})"
+        elif str(choice) == "3":
+            ngl = 99
+            moe_cache = 1024
+            ctx = 16384
+            model_vram_est = 6.0
+            applied_vram = 6.5
+            remain_layers = 0
+            flags = f"-cmoe --moe-cache-mib {moe_cache} -lm mmap -lzm on -nkvo -ctk q4_0 -ctv q4_0 {sampling}"
+            mode = f"MoE+PLE Balanced ({ctx} ctx - ~5G VRAM Reserved - SSD mmap - {opt_label})"
+        elif str(choice) == "4":
+            target_str = str(target_vram).strip().lower() if target_vram else "6.0"
+            m_num = re.search(r"(\d+(?:\.\d+)?)", target_str)
+            target = float(m_num.group(1)) if m_num else 6.0
+            max_safe = round(max(2.0, gpu_total_budget - 0.2), 1)
+            applied_vram = round(min(max(2.0, target), max_safe), 1)
+            if applied_vram < 4.5:
+                ngl = 0
+                model_vram_est = 0.0
+                remain_layers = blocks
+                flags = f"-lm mmap -lzm on -nkvo -ctk q8_0 -ctv q8_0 {sampling}"
+                mode = f"MoE+PLE Low VRAM Fallback RAM ({applied_vram}G Cap - SSD mmap - {opt_label})"
+            else:
+                ngl = 99
+                moe_cache = max(0, int((applied_vram - 4.5) * 1024))
+                model_vram_est = applied_vram
+                remain_layers = 0
+                cache_flag = f"--moe-cache-mib {moe_cache} " if moe_cache >= 256 else ""
+                flags = f"-cmoe {cache_flag}-lm mmap -lzm on -nkvo -ctk q8_0 -ctv q8_0 {sampling}"
+                mode = f"MoE+PLE Custom VRAM ({applied_vram}G Cap - {moe_cache}M Cache - SSD mmap - {opt_label})"
+            ctx = 16384
+        else:
+            ngl = 99
+            ctx = 32768
+            model_vram_est = 8.2
+            applied_vram = 9.2
+            remain_layers = 0
+            flags = f"-cmoe --moe-cache-mib 3072 -lm mmap -lzm on -ctk q8_0 -ctv q8_0 {sampling}"
+            mode = f"MoE+PLE Default Hybrid ({ctx} ctx - SSD mmap - {opt_label})"
+        res = f"{ngl}:{ctx}:{mode}:{flags}:{remain_layers}:{model_vram_est:.1f}:{applied_vram:.1f}:{blocks}\n"
+        _bat_write(res)
+        return
 
     # Force safe CPU/RAM strategy whenever no dedicated GPU VRAM is detected
     if total_vram <= 0.5:
@@ -804,30 +901,56 @@ def print_resource_banner(
     gpu_name, gpu_total, gpu_used, gpu_free = get_system_vram_info()
     ram_total, ram_used, ram_avail = get_system_ram_info()
 
-    if ngl >= total_blocks or ngl == 99:
+    nkvo = "-nkvo" in extra_flags
+    is_cmoe = "-cmoe" in extra_flags
+    moe_cache_gb = 0.0
+    if is_cmoe:
+        m_cache = re.search(r"--moe-cache-mib\s+(\d+)", extra_flags)
+        if m_cache:
+            moe_cache_gb = round(int(m_cache.group(1)) / 1024.0, 2)
+
+    bytes_per_tok = max(20, total_blocks) * (4608 if "q4_0" in extra_flags else 8704)
+    if is_cmoe:
+        kv_gb = round((ctx / 32768.0) * (0.65 if "q4_0" in extra_flags else 1.1), 2)
+    else:
+        kv_gb = round((ctx * bytes_per_tok) / (1024**3), 2)
+
+    if is_cmoe and ngl > 0:
+        gpu_layers = total_blocks
+        cpu_layers = 0
+        gpu_weights = round(5.2 + moe_cache_gb, 2)
+        cpu_weights = round(max(0.0, size_gb - gpu_weights), 2)
+        cuda_scratch = 0.6
+        model_vram_total = round(gpu_weights + (0.0 if nkvo else kv_gb) + cuda_scratch, 1)
+        model_ram_total = round(min(ram_total * 0.72, 16.0 + (kv_gb if nkvo else 0.0)), 1)
+    elif ngl >= total_blocks or ngl == 99:
         gpu_layers = total_blocks
         cpu_layers = 0
         gpu_weights = size_gb
         cpu_weights = 0.0
+        cuda_scratch = 0.3 if gpu_layers > 0 else 0.0
+        model_vram_total = round(gpu_weights + (0.0 if nkvo else kv_gb) + cuda_scratch, 1)
+        model_ram_total = round(cpu_weights + (kv_gb if nkvo else 0.0) + 0.3, 1)
     elif ngl <= 0:
         gpu_layers = 0
         cpu_layers = total_blocks
         gpu_weights = 0.0
         cpu_weights = size_gb
+        cuda_scratch = 0.0
+        model_vram_total = 0.0
+        model_ram_total = round(
+            min(ram_total * 0.75, cpu_weights + kv_gb + 0.3) if "-lm mmap" in extra_flags else (cpu_weights + kv_gb + 0.3),
+            1,
+        )
     else:
         gpu_layers = min(ngl, total_blocks)
         cpu_layers = max(0, total_blocks - gpu_layers)
         frac = gpu_layers / float(total_blocks)
         gpu_weights = round(size_gb * frac, 2)
         cpu_weights = round(size_gb * (1.0 - frac), 2)
-
-    nkvo = "-nkvo" in extra_flags
-    bytes_per_tok = max(20, total_blocks) * (4608 if "q4_0" in extra_flags else 8704)
-    kv_gb = round((ctx * bytes_per_tok) / (1024**3), 2)
-
-    cuda_scratch = 0.3 if gpu_layers > 0 else 0.0
-    model_vram_total = round(gpu_weights + (0.0 if nkvo else kv_gb) + cuda_scratch, 1)
-    model_ram_total = round(cpu_weights + (kv_gb if nkvo else 0.0) + 0.3, 1)
+        cuda_scratch = 0.3 if gpu_layers > 0 else 0.0
+        model_vram_total = round(gpu_weights + (0.0 if nkvo else kv_gb) + cuda_scratch, 1)
+        model_ram_total = round(cpu_weights + (kv_gb if nkvo else 0.0) + 0.3, 1)
 
     vram_pct = min(100, int((model_vram_total / gpu_total) * 100)) if gpu_total > 0.1 else 0
     ram_pct = min(100, int((model_ram_total / max(1.0, ram_total)) * 100))
@@ -842,6 +965,13 @@ def print_resource_banner(
 
     kv_vram_desc = "0.00 GB (Offloaded to System RAM via -nkvo)" if nkvo else f"{kv_gb:.2f} GB (Resident in VRAM)"
     kv_ram_desc = f"{kv_gb:.2f} GB (Resident in System RAM)" if nkvo else "0.00 GB (Resident in GPU VRAM)"
+    gpu_w_desc = (
+        f"Non-expert layers + {moe_cache_gb:.1f} GB MoE cache in VRAM"
+        if is_cmoe
+        else f"{gpu_layers}/{total_blocks} layers on GPU, {offload_pct}%"
+    )
+    cpu_w_label = "MoE Experts   " if is_cmoe else "CPU Layers    "
+    cpu_w_desc = "CPU P-cores + SSD mmap streaming (-lm mmap)" if is_cmoe else f"{cpu_layers} layers on CPU"
 
     lines = [
         "",
@@ -856,30 +986,28 @@ def print_resource_banner(
         "",
         "[Estimated VRAM / RAM Footprint]",
         f" * Est. Model VRAM : ~{model_vram_total:.1f} GB / {gpu_total:.1f} GB ({vram_pct}%)",
-        f"   - Weights       : ~{gpu_weights:.2f} GB ({gpu_layers}/{total_blocks} layers on GPU, {offload_pct}%)",
+        f"   - Weights       : ~{gpu_weights:.2f} GB ({gpu_w_desc})",
         f"   - KV Context    : ~{kv_vram_desc}",
         f"   - Compute Buf   : ~{cuda_scratch:.1f} GB",
         f" * Est. Model RAM  : ~{model_ram_total:.1f} GB / {ram_total:.1f} GB ({ram_pct}%)",
-        f"   - CPU Layers    : ~{cpu_weights:.2f} GB ({cpu_layers} layers on CPU)",
+        f"   - {cpu_w_label}: ~{cpu_weights:.2f} GB ({cpu_w_desc})",
         f"   - KV Context    : {kv_ram_desc}",
         " * Live Hardware Status:",
         f"   - GPU           : {gpu_name} [Total {gpu_total:.1f} GB | Used {gpu_used:.1f} GB | Free {gpu_free:.1f} GB]",
         f"   - System RAM    : [Total {ram_total:.1f} GB | Used {ram_used:.1f} GB | Free {ram_avail:.1f} GB]",
         "----------------------------------------------------------------------",
-        "[Service Endpoints (Web UI & OpenAI API)]",
-        " * Local PC Web UI       : http://127.0.0.1:8080",
-        f" * LAN (Phone / Tablet)  : http://{ep['lan']}:8080",
     ]
-    if ep.get("tailscale"):
-        lines.append(f" * Tailscale Remote      : http://{ep['tailscale']}:8080")
-    if ep.get("easytier"):
-        lines.append(f" * EasyTier Remote       : http://{ep['easytier']}:8080")
-    if ep.get("zerotier"):
-        lines.append(f" * ZeroTier Remote       : http://{ep['zerotier']}:8080")
-    lines.append(" * OpenAI-Compatible API : http://127.0.0.1:8080/v1")
-    token_active = bool((os.environ.get("WEB_ACCESS_TOKEN") or "").strip()) or os.path.exists(os.path.join(TARGET_DIR, ".access_token"))
-    if token_active:
-        lines.append(" * Remote Auth Protection: ENABLED (localhost stays password-free)")
+    try:
+        from network_helper import service_address_lines
+        if os.environ.get("USE_REMOTE") == "1" and os.environ.get("CORE_READY") == "1":
+            lines.extend(service_address_lines(ep, "Waiting for tunnel connection; URLs will appear once ready"))
+        else:
+            lines.extend(service_address_lines(ep))
+    except Exception:
+        lines.append("[Service Endpoints (Web UI & OpenAI API)]")
+        lines.append(" * Local PC Web UI       : http://127.0.0.1:8080")
+        lines.append(f" * LAN (Phone / Tablet)  : http://{ep['lan']}:8080")
+        lines.append(" * OpenAI-Compatible API : http://127.0.0.1:8080/v1")
     lines.append("======================================================================")
     lines.append("")
 

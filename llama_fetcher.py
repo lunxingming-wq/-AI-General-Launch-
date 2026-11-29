@@ -256,6 +256,29 @@ def iter_releases(max_pages=3):
             yield rel
 
 
+def candidate_releases(tag=None, max_pages=3):
+    if not tag:
+        yield from iter_releases(max_pages)
+        return
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+        raise RuntimeError("Invalid release tag.")
+    release = http_json(API_RELEASES + "/tags/" + tag)
+    marker = next((a for a in release.get("assets", []) if a["name"] == "nightly-tag.txt"), None)
+    if marker:
+        url = marker["browser_download_url"]
+        if not url.startswith("https://github.com/" + REPO + "/releases/download/"):
+            raise RuntimeError("Unexpected release marker URL.")
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            raw = resp.read(128)
+        if marker.get("digest") and marker["digest"] != "sha256:" + hashlib.sha256(raw).hexdigest():
+            raise RuntimeError("Release marker digest mismatch.")
+        build = raw.decode("ascii").strip()
+        if not re.fullmatch(r"b[0-9]+", build):
+            raise RuntimeError("Invalid build in release marker.")
+        release = http_json(API_RELEASES + "/tags/" + build)
+    yield release
+
+
 def parse_release_assets(release, arch):
     engines, cudarts = {}, {}
     for a in release.get("assets", []):
@@ -368,9 +391,7 @@ def build_plan(release, hw, variant_pref="auto"):
 
 
 def find_plan(hw, variant_pref="auto", tag=None):
-    for rel in iter_releases():
-        if tag and rel["tag_name"].lower() != tag.lower():
-            continue
+    for rel in candidate_releases(tag):
         plan = build_plan(rel, hw, variant_pref)
         if plan:
             return plan
@@ -405,7 +426,7 @@ def installed_info(target):
     text = run_cmd([exe, "--version"], timeout=15, merge_stderr=True)
     info["version_text"] = " ".join(text.split())[:160]
     m = re.search(r"build\s+(\d+)", text)
-    if m and not info["tag"]:
+    if m:
         info["tag"] = "b" + m.group(1)
     return info
 
@@ -786,9 +807,7 @@ def cmd_list(args):
     hw = detect_hardware()
     out("Contacting GitHub releases ...")
     try:
-        for rel in iter_releases(1):
-            if args.tag and rel["tag_name"].lower() != args.tag.lower():
-                continue
+        for rel in candidate_releases(args.tag, max_pages=1):
             engines, cudarts = parse_release_assets(rel, hw["arch"])
             if not engines:
                 continue
@@ -869,9 +888,8 @@ def cmd_menu(args):
 
 
 def parse_release_assets_for_tag(tag, arch):
-    for rel in iter_releases():
-        if rel["tag_name"].lower() == tag.lower():
-            return parse_release_assets(rel, arch)
+    for rel in candidate_releases(tag):
+        return parse_release_assets(rel, arch)
     return {}, {}
 
 

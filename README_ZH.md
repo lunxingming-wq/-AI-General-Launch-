@@ -13,16 +13,17 @@
 
 | 模块 | 说明 |
 | :--- | :--- |
-| **硬件自适应引擎拉取器** | `llama_fetcher.py`（主菜单 `[F]`）自动检测 CPU 架构（`x64`/`arm64`）、NVIDIA 算力与驱动 CUDA 版本（`nvidia-smi`）、AMD/Intel/高通 GPU 或纯 CPU，自动从 `ggml-org/llama.cpp` Releases 成对下载匹配的 `llama-server` 与 `cudart-llama-bin-*`，支持 SHA-256 校验、断点续传与防路径穿越解压 |
+| **硬件自适应引擎拉取器** | `llama_fetcher.py`（主菜单 `[F]`）自动检测 CPU 架构（`x64`/`arm64`）、NVIDIA 算力与驱动 CUDA 版本（`nvidia-smi`）、AMD/Intel/高通 GPU 或纯 CPU，自动从 `ggml-org/llama.cpp` Releases 成对下载匹配的 `llama-server` 与 `cudart-llama-bin-*`（支持直连 `--tag` 与 `nightly-tag.txt` 解析），支持 SHA-256 校验、断点续传与防路径穿越解压 |
 | **内置 GGUF 模型下载器** | `model_fetcher.py`（主菜单 `[D]`）纯标准库下载 `.gguf` 模型到 `models/`：内置轻量入门模型仓库、支持任意 Hugging Face 仓库实时拉取文件列表、自动成套下载分卷模型、支持直链下载，并可一键切换 **国际官方 (`huggingface.co`)** 与 **国内镜像 (`hf-mirror.com`)** |
-| **跨硬盘零复制模型管理** | `model_manager.py` 扫描 `models/` 及 `model_dirs.txt` 配置的任意外部目录（机械盘/移动硬盘跨盘直接加载，无需复制，带 `[Local]` / `[Drive X]` 标签）；自动合并分卷 GGUF（`*-00001-of-0000N.gguf`）为单条选项并计算总大小；智能匹配对应 `*mmproj*.gguf` 视觉组件，避免误挂到纯文本模型 |
+| **跨硬盘与子目录模型管理** | `model_manager.py` 扫描 `models/` 及 `model_dirs.txt` 配置目录及**一级子目录**（机械盘/移动硬盘跨盘零复制，带 `[Local]` / `[Drive X]` 标签）；自动合并分卷 GGUF（`*-00001-of-0000N.gguf`）；智能匹配对应 `*mmproj*.gguf` 视觉组件；内置超大 MoE+PLE 模型（`qwen4exp`/`qwen3next`）专属 `-cmoe --moe-cache-mib -lm mmap -lzm on` 调度 |
+| **动态大小核 CPU 绑核策略** | `ai_cpu_policy.py` 通过 Win32 `GetLogicalProcessorInformationEx` 自动识别 Intel 混合大小核或 AMD/常规多核 CPU：推理自动按物理大核每核 1 线程绑定，混合架构下运行期间将前台桌面应用临时引导至能效小核，并用 SQLite 日志确保崩溃/强退后完整还原线程亲和性 |
 | **全硬件真实显存识别** | 精确识别 NVIDIA（`nvidia-smi`）、AMD / Intel 独立显存（读取 Windows 64 位显示适配器注册表，不封顶 4GB），无独显时诚实识别为纯 CPU 模式（`0 GB`）并自动强制 `-ngl 0` 防 OOM |
-| **显存/内存腾退与守护** | `memory_optimizer.py` 支持暂停 Wallpaper Engine（配独立后台守护进程，正常退出、`Ctrl+C` 或直接点 `×` 关窗口均自动恢复壁纸）、压缩后台进程工作集、N 卡 CUDA 显存脉冲，且模式 `[2]` 的清理进程名单已外置到 `cleanup_apps.txt` 由用户自由编辑 |
-| **5 种动态运行策略** | 每次启动按当前实时剩余显存/内存动态计算 `-ngl` 层数、`-nkvo` 分配与安全 `-c` 上下文：全显存加速 / 显存装模型+内存装上下文(`-nkvo`) / 均衡共存 / 自定义显存上限 / 纯内存 |
+| **按窗口 PID 隔离清理与游戏豁免** | `memory_optimizer.py` 采用 `.optimizer_state.<pid>.json` 隔离多窗口（零全局 `taskkill`，具备 `8080`/`8081` 端口冲突保护）；自动检测前台 Steam / Windows 游戏并提供一键豁免；模式 `[2]` 关闭 `cleanup_apps.txt` 中的后台应用，并**在退出时自动拉回本次关闭的独立应用**与壁纸 |
+| **5 种动态策略 + 多路并发** | 每次启动动态计算 `-ngl`、`-nkvo` 与安全 `-c` 上下文；支持 **1~4 路并发生成 (`-np`)** 与 `--jinja` 模板支持 |
 | **对话模板自适应** | Qwen 系列使用内置 Jinja 模板；Llama / Gemma / Mistral / DeepSeek 等非 Qwen 架构自动使用 GGUF 内置原生模板 |
 | **双端角色卡管理** | 命令行 `[M]` 与网页右上角浮窗双端支持：搜索、展开全文、新建、编辑、删除、热切换、**原生默认（无角色）**、**临时自定义角色（可转存永久）** |
 | **Web / 移动端 / API 中枢** | `server_core.py` 提供桌面页 `/`、手机端 `/mobile`、OpenAI 接口 `/v1`、SQLite WAL 持久化会话、主动停止生成、阅后即焚分享 `/share/{token}`，以及**可选访问密钥保护** |
-| **可选多地区远程访问助手** | `remote_access.py`（主菜单 `[R]`）自动检测 LAN / Tailscale / EasyTier / ZeroTier 地址，并针对不同国家/地区提供可选的一键拉取与安装指引 |
+| **多地区远程访问与随模型启动隧道** | `remote_access.py`（主菜单 `[R]`）自动检测 LAN / Tailscale / EasyTier / ZeroTier 地址，支持**随模型同步启停 Cloudflare 临时公网隧道**（`launch-model`），并在检测到 Clash/TUN Fake-IP（`198.18.0.0/15`）时自动绑定物理网卡走 HTTP/2 连接 |
 
 ---
 
@@ -105,11 +106,12 @@ python remote_access.py tunnel                # 启动 Cloudflare Quick Tunnel�
 
 ```text
 ├── qidong.bat               # 主启动脚本（GitHub 开源版为英文 ASCII + chcp 65001）
+├── ai_cpu_policy.py         # 动态大小核 CPU 亲和性调度器与 SQLite 恢复日志
 ├── llama_fetcher.py         # 硬件自适应 llama.cpp + CUDA 运行时拉取器
 ├── model_fetcher.py         # 可选 GGUF 模型下载器（Hugging Face / hf-mirror / 直链）
-├── remote_access.py         # 可选多地区远程访问软件拉取与密钥助手
-├── model_manager.py         # 跨盘模型扫描、分卷合并、mmproj 智能匹配与显存策略计算
-├── memory_optimizer.py      # 显存/内存腾退与 Wallpaper Engine 守护恢复
+├── remote_access.py         # 可选多地区远程访问软件拉取、随模型启停隧道与密钥助手
+├── model_manager.py         # 跨盘/子目录模型扫描、分卷合并、MoE+PLE 与 mmproj 智能匹配
+├── memory_optimizer.py      # 按窗口 PID 隔离清理、前台游戏豁免、应用自动拉回与壁纸守护
 ├── role_manager.py          # 角色卡管理、模板同步与网页悬浮窗注入
 ├── server_core.py           # FastAPI Web & API 中枢、可选密钥中间件、移动端页面与反向代理
 ├── db_manager.py            # SQLite WAL 会话与阅后即焚分享链接
