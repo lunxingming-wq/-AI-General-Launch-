@@ -5,7 +5,7 @@
 # qidong — llama.cpp Smart Windows Launcher
 
 An out-of-the-box **Windows Local LLM (`GGUF` / `llama.cpp`) Launcher & Hardware Resource Orchestrator**.
-Double-click `qidong.bat`, then walk through a 5-step interactive menu (Model → Optimization → Strategy → Role → Length) to launch the inference engine and Web UI automatically.
+Double-click `qidong.bat`, then walk through the interactive wizard (Model → Cleanup & Game Exemption → Strategy → Role → Length, Parallel Slots & Access Mode) to launch the inference engine and Web UI automatically.
 
 ---
 
@@ -33,7 +33,7 @@ Double-click `qidong.bat`, then walk through a 5-step interactive menu (Model �
 - NVIDIA GPU, AMD/Intel GPU (Vulkan), or CPU-only PC
 - **Python 3.9+**
   - During Python installation from [python.org](https://www.python.org/downloads/windows/), check **"Add python.exe to PATH"** — or extract a portable/embedded Python into `python\` inside this folder.
-  - Standard library alone runs `qidong.bat`, `llama_fetcher.py`, `model_fetcher.py`, `remote_access.py`, `memory_optimizer.py`, and CLI role management.
+  - Standard library alone runs `qidong.bat`, `ai_cpu_policy.py`, `llama_fetcher.py`, `model_fetcher.py`, `remote_access.py`, `memory_optimizer.py`, and CLI role management.
   - Installing `requirements.txt` (`[I]` in main menu) enables the full Web Hub (`server_core.py`: persistent SQLite chats, online Web UI role editing, `/mobile`, burn-after-reading sharing, and optional Access Token auth). Without it, `qidong.bat` automatically falls back to native `llama-server` on port `8080`.
 
 ---
@@ -50,7 +50,7 @@ Double-click `qidong.bat`, then walk through a 5-step interactive menu (Model �
    - **Cross-Drive Zero-Copy Loading**: open `model_dirs.txt` and add absolute paths to existing model folders on any drive (e.g., `D:\AI\Models`, `E:\GGUF-Library`), one path per line.
 4. **Install Optional Web Hub Dependencies (`[I]`)**:
    - Press `I` in the main menu to run `pip install -r requirements.txt` (lets you pick Official PyPI or China Tsinghua Mirror).
-5. **Select a model and follow the 5-step wizard** (Model → Optimization → Strategy → Role → Max Response Length).
+5. **Select a model and follow the interactive wizard** (Model → Optimization & Game Exemption → Strategy → Role → Length, Parallel Slots & Local/Tunnel Access).
 
 ---
 
@@ -64,7 +64,7 @@ If you want to chat with your home PC's LLM from your phone or laptop **outside 
 | :--- | :--- | :--- | :--- |
 | **Global / Overseas** | **Tailscale** *(Recommended)* | Private WireGuard P2P mesh VPN; install on PC + Phone and visit `http://<100.x.x.x>:8080/mobile` | `[1]` Guided setup / optional `winget install Tailscale.Tailscale` |
 | **Mainland China** | **EasyTier** *(Recommended)* | Open-source decentralized P2P mesh VPN with CN-friendly public shared nodes; no overseas account required; Windows/Android/iOS support | `[2]` Auto-downloads portable `easytier-windows-*.zip` from `EasyTier/EasyTier` Releases (supports `--mirror`) into `tools/easytier/` |
-| **Any Region (No Phone App)** | **Cloudflare Tunnel (`cloudflared`)** | Creates a temporary public HTTPS URL (`https://*.trycloudflare.com`) without installing any app on your phone | `[3]` Auto-downloads portable `cloudflared.exe` into `tools/cloudflared/`; `[6]` launches quick tunnel |
+| **Any Region (No Phone App)** | **Cloudflare Tunnel (`cloudflared`)** | Creates a temporary public HTTPS URL (`https://*.trycloudflare.com`) without installing any app on your phone; auto-bypasses Clash/TUN Fake-IP via physical NIC over HTTP/2 | `[3]` Auto-downloads portable `cloudflared.exe` into `tools/cloudflared/`; `[6]` launches standalone or **with the model** |
 | **Cross-Region Alternative** | **ZeroTier One** | Mature virtual LAN working across China and global networks | `[4]` Guided setup / optional `winget install ZeroTier.ZeroTierOne` |
 
 > `network_helper.py` automatically detects active **LAN**, **Tailscale**, **EasyTier**, and **ZeroTier** IPs and prints them in the startup banner.
@@ -103,6 +103,9 @@ python remote_access.py install cloudflared   # Download portable cloudflared in
 python remote_access.py token gen             # Generate optional .access_token
 python remote_access.py token clear           # Disable optional .access_token
 python remote_access.py tunnel                # Launch Cloudflare Quick Tunnel (prompts to enable token)
+
+# 4. Dynamic CPU P/E-core topology check
+python ai_cpu_policy.py --detect-bat          # Inspect detected hybrid P/E-core masks & thread flags
 ```
 
 ---

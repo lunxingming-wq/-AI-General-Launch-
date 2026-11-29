@@ -5,7 +5,7 @@
 # qidong — llama.cpp Windows 智能启动中心
 
 一个开箱即用的 **Windows 本地大模型（GGUF / llama.cpp）智能启动与硬件资源调度工具**。  
-双击 `qidong.bat`，依次完成 5 步向导（选模型 → 选优化 → 选策略 → 选角色 → 选长度），即可一键启动推理引擎、桌面/手机 Web 界面与 OpenAI 兼容接口。
+双击 `qidong.bat`，按交互式向导依次选择（选模型 → 清理与游戏豁免 → 策略 → 角色 → 长度 / 并发路数 / 访问方式），即可一键启动推理引擎、桌面/手机 Web 界面与 OpenAI 兼容接口。
 
 ---
 
@@ -50,7 +50,7 @@
    - **跨硬盘加载**：编辑 `model_dirs.txt`，每行填一个已有模型目录绝对路径（如 `D:\AI\Models`），启动器直接跨盘读取无需复制。
 4. **一键安装可选 Web 中枢依赖（主菜单按 `I`）**：
    - 按 `I` 可选清华镜像源或官方 PyPI 安装 `fastapi`、`uvicorn`、`aiohttp`。
-5. **选择模型，按 5 步菜单完成启动**。
+5. **选择模型，按交互向导完成启动**（清理与游戏豁免 → 策略 → 角色 → 长度 / 并发路数 / 本地或公网隧道）。
 
 ---
 
@@ -64,7 +64,7 @@
 | :--- | :--- | :--- | :--- |
 | **海外 / 国际用户** | **Tailscale** *(首选)* | 私有 WireGuard P2P 虚拟局域网，电脑和手机登录同一账号即可访问 `http://<100.x.x.x>:8080/mobile` | `[1]` 引导安装 / 可选调用 `winget install Tailscale.Tailscale` |
 | **中国大陆用户** | **EasyTier** *(首选)* | 开源去中心化 P2P 异地组网，支持国内公共共享节点、无需海外账号，支持 Windows/Android/iOS | `[2]` 自动从 `EasyTier/EasyTier` Releases 拉取便携版至 `tools/easytier/`（支持 `--mirror`） |
-| **任意地区（手机免装 App）** | **Cloudflare Tunnel (`cloudflared`)** | 一条命令生成临时 HTTPS 公网链接（`https://*.trycloudflare.com`），手机浏览器直接打开 | `[3]` 自动拉取便携 `cloudflared.exe` 至 `tools/cloudflared/`；`[6]` 一键启动隧道 |
+| **任意地区（手机免装 App）** | **Cloudflare Tunnel (`cloudflared`)** | 一条命令生成临时 HTTPS 公网链接（`https://*.trycloudflare.com`），手机浏览器直接打开；遇到 Clash/TUN Fake-IP 自动绑定物理网卡走 HTTP/2 | `[3]` 自动拉取便携 `cloudflared.exe` 至 `tools/cloudflared/`；`[6]` 单独或**随模型同步启动** |
 | **跨区备选** | **ZeroTier One** | 成熟 P2P 虚拟局域网，国内与海外均可使用 | `[4]` 引导安装 / 可选调用 `winget install ZeroTier.ZeroTierOne` |
 
 > `network_helper.py` 启动时会自动检测并打印已激活的 **局域网 / Tailscale / EasyTier / ZeroTier** 访问地址。
@@ -98,7 +98,32 @@ python remote_access.py install cloudflared   # 自动拉取便携版 cloudflare
 python remote_access.py token gen             # 生成可选访问密钥 (.access_token)
 python remote_access.py token clear           # 关闭密钥保护
 python remote_access.py tunnel                # 启动 Cloudflare Quick Tunnel（未设密钥会自动提醒）
+
+# 4. 动态 CPU 大小核拓扑检测
+python ai_cpu_policy.py --detect-bat          # 查看自动识别的大小核掩码与推荐线程参数
 ```
+
+---
+
+## 启动流程与访问入口
+
+1. **选择模型**：输入序号，或按 `F`（引擎与 CUDA）、`D`（下载模型）、`R`（远程访问/密钥）、`I`（安装 Web 依赖）、`0`（退出）。
+2. **显存与内存优化**：`[1]` 极速深度清理 / `[2]` 极限清理（读取 `cleanup_apps.txt`，退出时自动拉回本次关闭的独立应用）/ `[3]` 温和清理内存 / `[4]` 跳过。若检测到前台有 Steam/Windows 游戏运行，会自动提示一键豁免该游戏及子进程。
+3. **运行策略**：`[1]` 全显存加速 / MoE+PLE 混合 / `[2]` 显存装模型 + 内存装 KV (`-nkvo`) / `[3]` 均衡共存 / `[4]` 自定义显存上限 / `[5]` 纯内存（无独显电脑自动安全回退 `-ngl 0`）。
+4. **角色设定**：选择 `role_setting.txt` 中的预设，或按 `N`（原生默认/无角色）、`E`（临时自定义）、`M`（角色管理中心）。
+5. **输出长度、并发路数与访问方式**：
+   - 生成长度：`1500` / `3000` / `7500` / `12000` / `-1`（不限制，默认推荐给带思考过程的模型）或自定义整数；
+   - 并发路数（`-np`）：支持 `1`、`2`、`3`、`4` 路共享上下文同时生成；
+   - 访问方式：`[1]` 本机 / 局域网（默认）或 `[2]` 随模型同步启动 Cloudflare 临时公网隧道（按 `R` 可先配置密钥/工具）。
+
+| 入口 | 地址 |
+| :--- | :--- |
+| 桌面端 Web UI | `http://127.0.0.1:8080/` |
+| 手机 / 平板工作站 | `http://<局域网或VPN地址>:8080/mobile`（或 `/m`） |
+| OpenAI 兼容接口 | `http://127.0.0.1:8080/v1` |
+| 阅后即焚分享链接 | `POST /api/links/create` → `/share/{token}` |
+
+> 注：`role_setting.txt` 中的示例角色卡保持原样保留；你可通过命令行 `[M]` 或网页右上角角色按钮自由增删改任意语言的角色。
 
 ---
 
