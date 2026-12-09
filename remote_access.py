@@ -483,7 +483,7 @@ def prepare_tunnel(mirror):
         out("A Cloudflare Quick Tunnel exposes port 8080 to the public internet.")
         if confirm("Generate & enable an Access Token right now before starting the tunnel?", default=True):
             cmd_token(argparse.Namespace(action="gen", value=None))
-    out("\nStarting Cloudflare Quick Tunnel -> http://127.0.0.1:8080 (Press Ctrl+C to stop)...")
+    out("\nStarting Cloudflare Quick Tunnel for port 8080. Once assigned, the public URL will appear under [Service Endpoints] below (Press Ctrl+C to stop)...")
     return [cf, "tunnel", *tunnel_transport_args(), "--url", "http://127.0.0.1:8080"]
 
 
@@ -497,20 +497,35 @@ def start_tunnel(command):
     def show_addresses():
         public_url = None
         registered = False
-        displayed = False
+        rate_limited = False
+        last_status = None
+        endpoints = None
         with process.stdout as stream:
             for line in stream:
                 out(line.rstrip())
-                if displayed:
-                    continue
-                match = re.search(r"https://([a-z0-9-]+)\.trycloudflare\.com\b", line, re.I)
-                if match and match.group(1).lower() not in ("api", "www"):
-                    public_url = match.group()
-                registered |= "Registered tunnel connection" in line
-                if registered and public_url:
-                    displayed = True
-                    lines = service_address_lines(get_all_network_endpoints(), public_url)
+                clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
+                if "quick tunnel provisioning failed with status 429" in clean.lower():
+                    rate_limited = True
+                for host in re.findall(r"https://([a-z0-9-]+)\.trycloudflare\.com\b", clean, re.I):
+                    if host.lower() not in ("api", "www"):
+                        public_url = f"https://{host}.trycloudflare.com"
+                if "Registered tunnel connection" in clean:
+                    registered = True
+                elif "Retrying connection" in clean:
+                    registered = False
+                status = (public_url, registered)
+                if public_url and status != last_status:
+                    last_status = status
+                    if endpoints is None:
+                        endpoints = get_all_network_endpoints()
+                    lines = service_address_lines(endpoints, public_url)
+                    lines.append("   Public status: " + ("Connected" if registered else "URL assigned; connecting edge node..."))
                     out("\n" + "\n".join(lines) + "\n")
+        if rate_limited and not public_url:
+            out("[Public Tunnel] Cloudflare temporarily rate-limited Quick Tunnel provisioning (HTTP 429). Keep this model running and retry later from another launcher window via [R] -> [6].")
+            return
+        out("[Public Tunnel] Tunnel closed; the public URL above is no longer active." if public_url else
+            "[Public Tunnel] Tunnel exited before obtaining a public URL. Check the logs above.")
 
     reader = threading.Thread(target=show_addresses, daemon=True)
     reader.start()
@@ -542,6 +557,8 @@ def launch_model(engine_args):
             command = prepare_tunnel(os.environ.get("LLAMA_FETCH_MIRROR"))
             if command:
                 tunnel, reader = start_tunnel(command)
+            else:
+                out("[Public Tunnel] Tunnel was not started for this session; using local/LAN addresses.")
         except (OSError, RuntimeError) as exc:
             out("Tunnel startup failed; continuing with local model launch. (%s)" % exc)
         return run(engine_args)

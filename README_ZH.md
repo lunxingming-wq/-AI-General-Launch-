@@ -64,7 +64,7 @@
 | :--- | :--- | :--- | :--- |
 | **海外 / 国际用户** | **Tailscale** *(首选)* | 私有 WireGuard P2P 虚拟局域网，电脑和手机登录同一账号即可访问 `http://<100.x.x.x>:8080/mobile` | `[1]` 引导安装 / 可选调用 `winget install Tailscale.Tailscale` |
 | **中国大陆用户** | **EasyTier** *(首选)* | 开源去中心化 P2P 异地组网，支持国内公共共享节点、无需海外账号，支持 Windows/Android/iOS | `[2]` 自动从 `EasyTier/EasyTier` Releases 拉取便携版至 `tools/easytier/`（支持 `--mirror`） |
-| **任意地区（手机免装 App）** | **Cloudflare Tunnel (`cloudflared`)** | 一条命令生成临时 HTTPS 公网链接（`https://*.trycloudflare.com`），手机浏览器直接打开；遇到 Clash/TUN Fake-IP 自动绑定物理网卡走 HTTP/2 | `[3]` 自动拉取便携 `cloudflared.exe` 至 `tools/cloudflared/`；`[6]` 单独或**随模型同步启动** |
+| **任意地区（手机免装 App）** | **Cloudflare Tunnel (`cloudflared`)** | 一条命令生成临时 HTTPS 公网链接（`https://*.trycloudflare.com`），手机浏览器直接打开；遇到 Clash/TUN Fake-IP 自动绑定物理网卡走 HTTP/2，实时显示连接状态与 HTTP 429 限流提示 | `[3]` 自动拉取便携 `cloudflared.exe` 至 `tools/cloudflared/`；`[6]` 单独或**随模型同步启动** |
 | **跨区备选** | **ZeroTier One** | 成熟 P2P 虚拟局域网，国内与海外均可使用 | `[4]` 引导安装 / 可选调用 `winget install ZeroTier.ZeroTierOne` |
 
 > `network_helper.py` 启动时会自动检测并打印已激活的 **局域网 / Tailscale / EasyTier / ZeroTier** 访问地址。

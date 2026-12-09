@@ -860,6 +860,7 @@ def _cleanup_registered_children(child_pids: List[int]) -> None:
             try:
                 subprocess.run(
                     ["taskkill", "/F", "/PID", str(pid_int)],
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=2,
@@ -994,6 +995,7 @@ def run_optimization(mode, game_pid=None):
                 try:
                     result = subprocess.run(
                         ["taskkill", "/F", "/PID", str(pid)],
+                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=2,

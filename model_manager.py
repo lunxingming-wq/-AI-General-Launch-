@@ -1000,7 +1000,8 @@ def print_resource_banner(
     try:
         from network_helper import service_address_lines
         if os.environ.get("USE_REMOTE") == "1" and os.environ.get("CORE_READY") == "1":
-            lines.extend(service_address_lines(ep, "Waiting for tunnel connection; URLs will appear once ready"))
+            lines.extend(service_address_lines(ep))
+            lines.append("   Public tunnel will launch next; URL will appear once assigned.")
         else:
             lines.extend(service_address_lines(ep))
     except Exception:
