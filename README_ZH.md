@@ -15,7 +15,7 @@
 | :--- | :--- |
 | **硬件自适应引擎拉取器** | `llama_fetcher.py`（主菜单 `[F]`）自动检测 CPU 架构（`x64`/`arm64`）、NVIDIA 算力与驱动 CUDA 版本（`nvidia-smi`）、AMD/Intel/高通 GPU 或纯 CPU，自动从 `ggml-org/llama.cpp` Releases 成对下载匹配的 `llama-server` 与 `cudart-llama-bin-*`（支持直连 `--tag` 与 `nightly-tag.txt` 解析），支持 SHA-256 校验、断点续传与防路径穿越解压 |
 | **内置 GGUF 模型下载器** | `model_fetcher.py`（主菜单 `[D]`）纯标准库下载 `.gguf` 模型到 `models/`：内置轻量入门模型仓库、支持任意 Hugging Face 仓库实时拉取文件列表、自动成套下载分卷模型、支持直链下载，并可一键切换 **国际官方 (`huggingface.co`)** 与 **国内镜像 (`hf-mirror.com`)** |
-| **跨硬盘与子目录模型管理** | `model_manager.py` 扫描 `models/` 及 `model_dirs.txt` 配置目录及**一级子目录**（机械盘/移动硬盘跨盘零复制，带 `[Local]` / `[Drive X]` 标签）；自动合并分卷 GGUF（`*-00001-of-0000N.gguf`）；智能匹配对应 `*mmproj*.gguf` 视觉组件；内置超大 MoE+PLE 模型（`qwen4exp`/`qwen3next`）专属 `-cmoe --moe-cache-mib -lm mmap -lzm on` 调度 |
+| **跨硬盘与子目录模型管理** | `model_manager.py` 扫描 `models/` 及 `model_dirs.txt` 配置目录及**一级子目录**（机械盘/移动硬盘跨盘零复制，带 `[Local]` / `[Drive X]` 标签）；自动合并分卷 GGUF（`*-00001-of-0000N.gguf`）；智能匹配对应 `*mmproj*.gguf` 视觉组件；自动解析 GGUF 专家与 MLA 结构：可入内存的中大型 MoE（如 GLM-4.7-Flash / Qwen-35B）走 `-ncmoe N -lm none -cram 1024` 消除机械盘 mmap 掉速，超内存 MoE（如 Qwen3.8-Flash-Next / GLM-5.3 `glm5-next`）走 `-cmoe --moe-cache-mib -lm mmap -lzm on -nr -cram 512` |
 | **动态大小核 CPU 绑核策略** | `ai_cpu_policy.py` 通过 Win32 `GetLogicalProcessorInformationEx` 自动识别 Intel 混合大小核或 AMD/常规多核 CPU：推理自动按物理大核每核 1 线程绑定，混合架构下运行期间将前台桌面应用临时引导至能效小核，并用 SQLite 日志确保崩溃/强退后完整还原线程亲和性 |
 | **全硬件真实显存识别** | 精确识别 NVIDIA（`nvidia-smi`）、AMD / Intel 独立显存（读取 Windows 64 位显示适配器注册表，不封顶 4GB），无独显时诚实识别为纯 CPU 模式（`0 GB`）并自动强制 `-ngl 0` 防 OOM |
 | **按窗口 PID 隔离清理与游戏豁免** | `memory_optimizer.py` 采用 `.optimizer_state.<pid>.json` 隔离多窗口（零全局 `taskkill`，具备 `8080`/`8081` 端口冲突保护）；自动检测前台 Steam / Windows 游戏并提供一键豁免；模式 `[2]` 关闭 `cleanup_apps.txt` 中的后台应用，并**在退出时自动拉回本次关闭的独立应用**与壁纸 |
@@ -109,7 +109,7 @@ python ai_cpu_policy.py --detect-bat          # 查看自动识别的大小核�
 
 1. **选择模型**：输入序号，或按 `F`（引擎与 CUDA）、`D`（下载模型）、`R`（远程访问/密钥）、`I`（安装 Web 依赖）、`0`（退出）。
 2. **显存与内存优化**：`[1]` 极速深度清理 / `[2]` 极限清理（读取 `cleanup_apps.txt`，退出时自动拉回本次关闭的独立应用）/ `[3]` 温和清理内存 / `[4]` 跳过。若检测到前台有 Steam/Windows 游戏运行，会自动提示一键豁免该游戏及子进程。
-3. **运行策略**：`[1]` 全显存加速 / MoE+PLE 混合 / `[2]` 显存装模型 + 内存装 KV (`-nkvo`) / `[3]` 均衡共存 / `[4]` 自定义显存上限 / `[5]` 纯内存（无独显电脑自动安全回退 `-ngl 0`）。
+3. **运行策略**：`[1]` 全显存加速 / 自适应 MoE 混合（`-ncmoe` 常驻或 `-cmoe -lm mmap`） / `[2]` 显存装模型 + 内存装 KV (`-nkvo`) / `[3]` 均衡共存 / `[4]` 自定义显存上限 / `[5]` 纯内存（无独显电脑自动安全回退 `-ngl 0`）。
 4. **角色设定**：选择 `role_setting.txt` 中的预设，或按 `N`（原生默认/无角色）、`E`（临时自定义）、`M`（角色管理中心）。
 5. **输出长度、并发路数与访问方式**：
    - 生成长度：`1500` / `3000` / `7500` / `12000` / `-1`（不限制，默认推荐给带思考过程的模型）或自定义整数；

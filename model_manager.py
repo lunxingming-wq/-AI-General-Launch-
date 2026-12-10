@@ -358,6 +358,209 @@ def read_gguf_blocks(filepath):
     return blocks
 
 
+_GGML_TYPE_INFO = {
+    0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20),
+    6: (32, 22), 7: (32, 24), 8: (32, 34), 9: (32, 36),
+    10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176),
+    14: (256, 210), 15: (256, 292), 16: (256, 66), 17: (256, 74),
+    18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110),
+    22: (256, 82), 23: (256, 136), 29: (256, 56), 30: (1, 2),
+    34: (256, 54), 35: (256, 66), 39: (32, 17), 42: (32, 10),
+}
+
+
+def read_gguf_full_profile(filepath):
+    """Parse and cache GGUF architecture, blocks, MoE expert counts, tensor sizes (GiB), and MLA flag."""
+    full_path = os.path.abspath(filepath)
+    try:
+        mtime = os.path.getmtime(full_path)
+    except Exception:
+        mtime = None
+
+    cache = {}
+    if mtime is not None and os.path.exists(CACHE_FILE):
+        try:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+            cached = cache.get(full_path)
+            if (
+                cached
+                and cached.get("mtime") == mtime
+                and cached.get("profile_ver") == 2
+                and "moe_nonexp_gb" in cached
+            ):
+                return (
+                    int(cached.get("blocks", 40) or 40),
+                    str(cached.get("arch", "unknown")),
+                    int(cached.get("expert_count", 0)),
+                    float(cached.get("moe_nonexp_gb", 0.0)),
+                    float(cached.get("moe_exps_gb", 0.0)),
+                    int(cached.get("moe_blocks", 0)),
+                    bool(cached.get("is_mla", False)),
+                )
+        except Exception:
+            cache = {}
+
+    expert_count = 0
+    nonexp_bytes = 0
+    exp_bytes = 0
+    arch = "unknown"
+    blocks = 0
+    is_mla = False
+    moe_block_ids = set()
+    try:
+        parent = os.path.dirname(full_path)
+        base = os.path.basename(full_path)
+        m_split = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", base, re.IGNORECASE)
+        if m_split:
+            prefix, _, tot_s = m_split.groups()
+            shard_paths = []
+            for idx in range(1, int(tot_s) + 1):
+                sp = os.path.join(parent, f"{prefix}-{idx:05d}-of-{tot_s}.gguf")
+                if os.path.exists(sp):
+                    shard_paths.append(sp)
+            if not shard_paths:
+                shard_paths = [full_path]
+        else:
+            shard_paths = [full_path]
+
+        scalar_sz = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+        moe_archs = (
+            "qwen4exp", "qwen3next", "qwen35moe", "qwen3moe",
+            "glm4moe", "glm4moe_lite", "glm5-next", "deepseek2", "kimi-k2", "minimax-m2",
+        )
+        for sp in shard_paths:
+            with open(sp, "rb") as f:
+                if f.read(4) != b"GGUF":
+                    continue
+                version = struct.unpack("<I", f.read(4))[0]
+                if version >= 2:
+                    n_tensors, n_kv = struct.unpack("<QQ", f.read(16))
+                else:
+                    n_tensors, n_kv = struct.unpack("<II", f.read(8))
+
+                def _rstr():
+                    ln = struct.unpack("<Q" if version >= 2 else "<I", f.read(8 if version >= 2 else 4))[0]
+                    return f.read(ln).decode("utf-8", errors="ignore")
+
+                def _rval(vt):
+                    if vt == 8:
+                        return _rstr()
+                    if vt == 9:
+                        at, al = struct.unpack("<IQ" if version >= 2 else "<II", f.read(12 if version >= 2 else 8))
+                        if at in scalar_sz:
+                            f.seek(scalar_sz[at] * al, 1)
+                            return None
+                        for _ in range(al):
+                            _rval(at)
+                        return None
+                    sz = scalar_sz.get(vt, 0)
+                    raw = f.read(sz)
+                    if vt == 4:
+                        return struct.unpack("<I", raw)[0]
+                    if vt == 5:
+                        return struct.unpack("<i", raw)[0]
+                    return None
+
+                for _ in range(n_kv):
+                    k = _rstr()
+                    vt = struct.unpack("<I", f.read(4))[0]
+                    v = _rval(vt)
+                    if k == "general.architecture" and v:
+                        arch = str(v).lower()
+                    elif k.endswith(".block_count") and isinstance(v, int):
+                        blocks = v
+                    elif k.endswith(".expert_count") and isinstance(v, int):
+                        expert_count = v
+                    elif k.endswith(".kv_lora_rank") and isinstance(v, int) and v > 0:
+                        is_mla = True
+
+                # Only inspect tensor headers for MoE architectures (zero weight reads)
+                if expert_count <= 1 and arch not in moe_archs:
+                    break
+
+                # Detect optional unused MTP layer (blk.<blocks-1>.nextn.*) before summing tensors
+                tensors = []
+                mtp_blk_prefix = None
+                for _ in range(n_tensors):
+                    tname = _rstr()
+                    nd = struct.unpack("<I", f.read(4))[0]
+                    dims = struct.unpack(f"<{nd}Q", f.read(8 * nd))
+                    ttype, _ = struct.unpack("<IQ", f.read(12))
+                    if ".nextn." in tname and tname.startswith("blk."):
+                        parts = tname.split(".")
+                        if len(parts) >= 2:
+                            mtp_blk_prefix = f"blk.{parts[1]}."
+                    tensors.append((tname, dims, ttype))
+
+                for tname, dims, ttype in tensors:
+                    if mtp_blk_prefix and tname.startswith(mtp_blk_prefix):
+                        continue
+                    nel = 1
+                    for d in dims:
+                        nel *= d
+                    bsz, bpb = _GGML_TYPE_INFO.get(ttype, (256, 82))
+                    nb = (nel // bsz) * bpb
+                    if "_exps." in tname:
+                        exp_bytes += nb
+                        if tname.startswith("blk."):
+                            parts = tname.split(".")
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                moe_block_ids.add(int(parts[1]))
+                    elif any(kw in tname for kw in ("per_layer", "ngram", ".ple_")):
+                        continue
+                    else:
+                        nonexp_bytes += nb
+    except Exception:
+        pass
+
+    if blocks <= 0:
+        blocks = 40
+    nonexp_gb = round(nonexp_bytes / (1024**3), 2)
+    exps_gb = round(exp_bytes / (1024**3), 2)
+    moe_blocks = len(moe_block_ids)
+
+    if mtime is not None:
+        try:
+            entry = cache.get(full_path) or {}
+            entry.update({
+                "mtime": mtime,
+                "blocks": blocks,
+                "arch": arch,
+                "expert_count": expert_count,
+                "moe_nonexp_gb": nonexp_gb,
+                "moe_exps_gb": exps_gb,
+                "moe_blocks": moe_blocks,
+                "is_mla": is_mla,
+                "profile_ver": 2,
+            })
+            cache[full_path] = entry
+            with open(CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump(cache, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    return blocks, arch, expert_count, nonexp_gb, exps_gb, moe_blocks, is_mla
+
+
+def read_gguf_moe_profile(filepath):
+    """Return (expert_count, nonexp_gb, exps_gb) for a GGUF model (including multi-part splits)."""
+    _, _, expert_count, nonexp_gb, exps_gb, _, _ = read_gguf_full_profile(filepath)
+    return expert_count, nonexp_gb, exps_gb
+
+
+def _kv_bytes_per_token(blocks, is_mla=False, is_q4=False):
+    b = max(20, int(blocks or 40))
+    if is_mla:
+        return b * (320 if is_q4 else 600)
+    return b * (4608 if is_q4 else 8704)
+
+
+def _estimate_kv_gb(ctx, blocks, is_mla=False, is_q4=False):
+    """Estimate KV cache size (GiB) for MLA latent-compressed or standard GQA models."""
+    return round((ctx * _kv_bytes_per_token(blocks, is_mla=is_mla, is_q4=is_q4)) / (1024**3), 2)
+
+
 def get_configured_model_dirs():
     """
     Return all configured model scan directories:
@@ -457,7 +660,9 @@ def scan_models():
                     arch = cached.get("arch", "unknown")
                 else:
                     blocks, arch = read_gguf_blocks_and_arch(full_path)
-                    cache[full_path] = {"mtime": mtime, "blocks": blocks, "size_gb": size_gb, "arch": arch}
+                    prev_c = cache.get(full_path) or {}
+                    prev_c.update({"mtime": mtime, "blocks": blocks, "size_gb": size_gb, "arch": arch})
+                    cache[full_path] = prev_c
                     cache_dirty = True
 
                 is_unsupported = arch in NON_LLM_ARCHS
@@ -553,7 +758,7 @@ def calc_strategy(filepath, choice, is_oversized, target_vram=None, opt_choice="
         print(f"[WARNING] calc_strategy: cannot read model size ({filepath}): {e}", file=sys.stderr)
         size_gb = 5.0
 
-    blocks, arch = read_gguf_blocks_and_arch(filepath)
+    blocks, arch, expert_count, moe_nonexp_gb, moe_exps_gb, moe_blocks, is_mla = read_gguf_full_profile(filepath)
     if blocks <= 0:
         blocks = 40
     gb_per_layer = max(0.05, size_gb / blocks)
@@ -582,81 +787,336 @@ def calc_strategy(filepath, choice, is_oversized, target_vram=None, opt_choice="
         avail_ram_budget = round(max(3.0, avail_ram - 3.0), 1)
         opt_label = "As-Is (Unoptimized)"
 
-    # Dedicated scheduling for giant MoE+PLE architectures (e.g., qwen4exp / qwen3next)
-    if is_giant_moe_ple:
-        sampling = "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0"
-        is_swift = "swift" in fname_low
-        base_nonexp_vram = 4.9 if is_swift else 5.2
-        max_moe_cache = 3584 if is_swift else 3072
-        if total_vram <= 0.5 or str(choice) == "5":
+    # RAM-fitting non-PLE MoEs (e.g. GLM-4.7-Flash 17G, Qwen-35B, Gemma-26B):
+    # prefer -ngl 99 + -ncmoe N (partial MoE resident in VRAM) + -lm none to avoid mmap page-fault stalls
+    is_ram_fitting_moe = (
+        not is_giant_moe_ple
+        and expert_count > 1
+        and moe_exps_gb >= 4.0
+        and size_gb <= max(16.0, total_ram - 6.0)
+        and (
+            str(choice) != "1"
+            or size_gb > max(8.0, gpu_total_budget - 1.2)
+        )
+    )
+    if is_ram_fitting_moe and total_vram > 0.5:
+        sampling = "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0" if arch.startswith("qwen") else (
+            "--temp 1.0 --top-p 0.95" if (arch in ("deepseek2", "glm5-next", "glm4moe", "glm4moe_lite") or "glm" in fname_low) else ""
+        )
+        samp_tail = f" {sampling}" if sampling else ""
+        safe_vram_pool = min(gpu_total_budget, max(1.0, total_vram - 0.8))
+        base_nonexp = moe_nonexp_gb if moe_nonexp_gb >= 0.5 else 1.5
+        eff_moe_blks = max(1, moe_blocks or max(1, blocks - 1))
+        gb_per_moe = max(0.08, moe_exps_gb / eff_moe_blks)
+
+        def _fit_ncmoe(vram_limit: float, kv_gb_on_gpu: float, compute_margin: float = 0.75):
+            if vram_limit < base_nonexp + kv_gb_on_gpu + 0.45:
+                return None, 0.0
+            vram_for_moe = max(0.0, vram_limit - base_nonexp - kv_gb_on_gpu - compute_margin)
+            gpu_moe_layers = min(eff_moe_blks, max(0, int(vram_for_moe / gb_per_moe)))
+            ncmoe_val = max(0, min(blocks, blocks - gpu_moe_layers))
+            gpu_used_est = round(min(total_vram, base_nonexp + gpu_moe_layers * gb_per_moe), 1)
+            return ncmoe_val, gpu_used_est
+
+        def _ram_load_mode(cpu_weights_gb: float, kv_host_gb: float) -> str:
+            # Use -lm none when RAM comfortably fits CPU-resident experts + KV; else fall back to mmap -nr
+            if avail_ram_budget >= cpu_weights_gb + kv_host_gb + 2.5:
+                return "-lm none -cram 1024"
+            return "-lm mmap -nr -cram 512"
+
+        if str(choice) == "5":
             ngl = 0
-            ctx = 16384
+            ctx = 65536 if (is_mla and avail_ram_budget >= size_gb + 4.0) else (32768 if avail_ram_budget >= size_gb + 6.0 else 16384)
             applied_vram = 0.0
             model_vram_est = 0.0
             remain_layers = blocks
-            flags = f"-lm mmap -lzm on -ctk q8_0 -ctv q8_0 {sampling}"
-            mode = f"MoE+PLE Pure RAM ({ctx} ctx - SSD mmap - {opt_label})"
+            load_flag = _ram_load_mode(size_gb, _estimate_kv_gb(ctx, blocks, is_mla, False))
+            flags = f"{load_flag} -ctk q8_0 -ctv q8_0{samp_tail}"
+            mode = f"MoE Pure RAM ({ctx} ctx - {'Full RAM -lm none' if '-lm none' in load_flag else 'mmap On-Demand'} - {opt_label})"
+        elif str(choice) == "1" and size_gb <= gpu_total_budget - _estimate_kv_gb(32768 if is_mla else 16384, blocks, is_mla, False) - 0.6:
+            ngl = 99
+            ctx = 32768 if (is_mla or gpu_total_budget - size_gb >= 2.2) else 16384
+            kv_res = _estimate_kv_gb(ctx, blocks, is_mla, False)
+            model_vram_est = size_gb
+            applied_vram = round(min(total_vram, size_gb + kv_res + 0.4), 1)
+            remain_layers = 0
+            flags = f"-cram 1024 -ctk q8_0 -ctv q8_0{samp_tail}"
+            mode = f"MoE Full VRAM Turbo ({ctx} ctx - All GPU - {opt_label})"
         elif str(choice) == "1":
-            ngl = 99
-            moe_cache = min(max_moe_cache, max(1024, int(max(1.0, gpu_total_budget - (5.6 if is_swift else 6.0)) * 1024)))
-            if total_vram >= 11.9 and "flash-next" in fname_low and "ud-iq1_s" in fname_low:
-                extra_cache = max(0, int((free_vram - 10.0) * 1024))
-                moe_cache = min(4096, moe_cache + extra_cache)
-                if os.environ.get("QIDONG_EXPERT_MIB") == "4096":
-                    moe_cache = 4096
-            ctx = 32768 if gpu_total_budget >= 8.5 else 16384
-            model_vram_est = round(min(total_vram, base_nonexp_vram + moe_cache / 1024.0), 1)
-            applied_vram = round(min(total_vram, model_vram_est + 1.0), 1)
-            remain_layers = 0
-            flags = f"-cmoe --moe-cache-mib {moe_cache} -lm mmap -lzm on -ctk q8_0 -ctv q8_0 {sampling}"
-            mode = f"MoE+PLE Hybrid ({ctx} ctx - {moe_cache}M MoE Cache - SSD mmap - {opt_label})"
+            ctx = 8192
+            kv_res = _estimate_kv_gb(ctx, blocks, is_mla, False)
+            ncmoe_val, model_vram_est = None, 0.0
+            desired_moe_vram = max(2.2, min(4.2, moe_exps_gb * 0.28))
+            for c_try in (32768, 16384, 8192):
+                k_try = _estimate_kv_gb(c_try, blocks, is_mla, False)
+                n_try, m_try = _fit_ncmoe(safe_vram_pool, k_try, compute_margin=0.8)
+                if n_try is not None and (safe_vram_pool - base_nonexp - k_try - 0.8 >= desired_moe_vram or c_try == 8192):
+                    ctx, kv_res, ncmoe_val, model_vram_est = c_try, k_try, n_try, m_try
+                    break
+            if ncmoe_val is None:
+                weights_budget = round(max(1.5, safe_vram_pool - 1.2), 1)
+                ngl = min(blocks - 2, max(0, int(weights_budget / gb_per_layer)))
+                model_vram_est = round(ngl * gb_per_layer, 1)
+                remain_layers = blocks - ngl
+                applied_vram = round(min(total_vram, model_vram_est + kv_res + 0.5), 1)
+                cpu_gb = max(0.0, size_gb - model_vram_est)
+                load_flag = _ram_load_mode(cpu_gb, 0.0)
+                flags = f"{load_flag} -ctk q8_0 -ctv q8_0{samp_tail}"
+                mode = f"MoE Low VRAM Fallback ({ctx} ctx - GPU {ngl}/{blocks}L - {opt_label})"
+            else:
+                ngl = 99
+                remain_layers = 0
+                applied_vram = round(min(total_vram, model_vram_est + kv_res + 0.4), 1)
+                cpu_gb = max(0.0, size_gb - model_vram_est)
+                load_flag = _ram_load_mode(cpu_gb, 0.0)
+                moe_part = f"-ncmoe {ncmoe_val}" if ncmoe_val > 0 else ""
+                flags = f"{moe_part} {load_flag} -ctk q8_0 -ctv q8_0{samp_tail}".strip()
+                gpu_m = max(0, blocks - ncmoe_val)
+                mode = f"MoE Resident Split ({ctx} ctx - GPU {gpu_m}/{blocks}L - {opt_label})"
         elif str(choice) == "2":
-            ngl = 99
-            moe_cache = min(max_moe_cache, max(1024, int(max(1.0, gpu_total_budget - (5.2 if is_swift else 5.5)) * 1024)))
-            ctx = 49152 if avail_ram_budget >= 18.0 else 32768
-            model_vram_est = round(min(total_vram, base_nonexp_vram + moe_cache / 1024.0), 1)
-            applied_vram = round(min(total_vram, model_vram_est + 0.5), 1)
-            remain_layers = 0
-            flags = f"-cmoe --moe-cache-mib {moe_cache} -lm mmap -lzm on -nkvo -ctk q8_0 -ctv q8_0 {sampling}"
-            mode = f"MoE+PLE Long Context ({ctx} ctx - KV in RAM - SSD mmap - {opt_label})"
+            ctx = 65536 if (is_mla and avail_ram_budget >= 12.0) else (49152 if avail_ram_budget >= 18.0 else 32768)
+            kv_host = _estimate_kv_gb(ctx, blocks, is_mla, False)
+            ncmoe_val, model_vram_est = _fit_ncmoe(safe_vram_pool, 0.0, compute_margin=0.7)
+            if ncmoe_val is None:
+                weights_budget = round(max(1.5, safe_vram_pool - 0.6), 1)
+                ngl = min(blocks - 1, max(0, int(weights_budget / gb_per_layer)))
+                model_vram_est = round(ngl * gb_per_layer, 1)
+                remain_layers = blocks - ngl
+                applied_vram = round(min(total_vram, model_vram_est + 0.4), 1)
+                load_flag = _ram_load_mode(max(0.0, size_gb - model_vram_est), kv_host)
+                flags = f"{load_flag} -nkvo -ctk q8_0 -ctv q8_0{samp_tail}"
+                mode = f"MoE Long Ctx Fallback ({ctx} ctx - GPU {ngl}/{blocks}L - KV in RAM - {opt_label})"
+            else:
+                ngl = 99
+                remain_layers = 0
+                applied_vram = round(min(total_vram, model_vram_est + 0.4), 1)
+                load_flag = _ram_load_mode(max(0.0, size_gb - model_vram_est), kv_host)
+                moe_part = f"-ncmoe {ncmoe_val}" if ncmoe_val > 0 else ""
+                flags = f"{moe_part} {load_flag} -nkvo -ctk q8_0 -ctv q8_0{samp_tail}".strip()
+                gpu_m = max(0, blocks - ncmoe_val)
+                mode = f"MoE Long Ctx Resident ({ctx} ctx - GPU {gpu_m}/{blocks}L - KV in RAM - {opt_label})"
         elif str(choice) == "3":
-            ngl = 99
-            moe_cache = 1024
-            ctx = 16384
-            model_vram_est = 6.0
-            applied_vram = 6.5
-            remain_layers = 0
-            flags = f"-cmoe --moe-cache-mib {moe_cache} -lm mmap -lzm on -nkvo -ctk q4_0 -ctv q4_0 {sampling}"
-            mode = f"MoE+PLE Balanced ({ctx} ctx - ~5G VRAM Reserved - SSD mmap - {opt_label})"
+            reserved_free = min(4.2 if opt in ("1", "2") else 5.0, round(total_vram * 0.4, 1))
+            budget3 = min(safe_vram_pool, round(max(2.0, total_vram - reserved_free), 1))
+            ctx = 32768 if is_mla else 16384
+            kv_host = _estimate_kv_gb(ctx, blocks, is_mla, True)
+            ncmoe_val, model_vram_est = _fit_ncmoe(budget3, 0.0, compute_margin=0.6)
+            if ncmoe_val is None:
+                weights_budget = round(max(1.0, budget3 - 0.5), 1)
+                ngl = min(blocks - 1, max(0, int(weights_budget / gb_per_layer)))
+                model_vram_est = round(ngl * gb_per_layer, 1)
+                remain_layers = blocks - ngl
+                applied_vram = round(min(total_vram, model_vram_est + 0.4), 1)
+                load_flag = _ram_load_mode(max(0.0, size_gb - model_vram_est), kv_host)
+                flags = f"{load_flag} -nkvo -ctk q4_0 -ctv q4_0{samp_tail}"
+            else:
+                ngl = 99
+                remain_layers = 0
+                applied_vram = round(min(total_vram, model_vram_est + 0.4), 1)
+                load_flag = _ram_load_mode(max(0.0, size_gb - model_vram_est), kv_host)
+                moe_part = f"-ncmoe {ncmoe_val}" if ncmoe_val > 0 else ""
+                flags = f"{moe_part} {load_flag} -nkvo -ctk q4_0 -ctv q4_0{samp_tail}".strip()
+            mode = f"MoE Balanced Resident ({ctx} ctx - ~{reserved_free:.1f}G VRAM Reserved - {opt_label})"
         elif str(choice) == "4":
             target_str = str(target_vram).strip().lower() if target_vram else "6.0"
             m_num = re.search(r"(\d+(?:\.\d+)?)", target_str)
             target = float(m_num.group(1)) if m_num else 6.0
             max_safe = round(max(2.0, gpu_total_budget - 0.2), 1)
             applied_vram = round(min(max(2.0, target), max_safe), 1)
-            if applied_vram < 4.5:
+            ctx = 32768 if is_mla else 16384
+            kv_host = _estimate_kv_gb(ctx, blocks, is_mla, False)
+            ncmoe_val, model_vram_est = _fit_ncmoe(applied_vram, 0.0, compute_margin=0.45)
+            if ncmoe_val is None:
+                target_w = max(0.5, applied_vram - 0.3)
+                ngl = min(blocks - 1, max(0, int(target_w / gb_per_layer)))
+                model_vram_est = round(ngl * gb_per_layer, 1)
+                remain_layers = blocks - ngl
+                load_flag = _ram_load_mode(max(0.0, size_gb - model_vram_est), kv_host)
+                flags = f"{load_flag} -nkvo -ctk q8_0 -ctv q8_0{samp_tail}"
+                mode = f"MoE Custom VRAM ({applied_vram}G Cap - GPU {ngl}/{blocks}L - {opt_label})"
+            else:
+                ngl = 99
+                remain_layers = 0
+                load_flag = _ram_load_mode(max(0.0, size_gb - model_vram_est), kv_host)
+                moe_part = f"-ncmoe {ncmoe_val}" if ncmoe_val > 0 else ""
+                flags = f"{moe_part} {load_flag} -nkvo -ctk q8_0 -ctv q8_0{samp_tail}".strip()
+                gpu_m = max(0, blocks - ncmoe_val)
+                mode = f"MoE Custom Resident ({applied_vram}G Cap - GPU {gpu_m}/{blocks}L - {opt_label})"
+        else:
+            ctx = 32768 if is_mla else 16384
+            kv_res = _estimate_kv_gb(ctx, blocks, is_mla, False)
+            ncmoe_val, model_vram_est = _fit_ncmoe(safe_vram_pool, kv_res, compute_margin=0.8)
+            ngl = 99
+            remain_layers = 0
+            if ncmoe_val is None:
+                ncmoe_val = blocks
+                model_vram_est = base_nonexp
+            applied_vram = round(min(total_vram, model_vram_est + kv_res + 0.4), 1)
+            load_flag = _ram_load_mode(max(0.0, size_gb - model_vram_est), 0.0)
+            moe_part = f"-ncmoe {ncmoe_val}" if ncmoe_val > 0 else ""
+            flags = f"{moe_part} {load_flag} -ctk q8_0 -ctv q8_0{samp_tail}".strip()
+            mode = f"MoE Default Resident ({ctx} ctx - {opt_label})"
+        res = f"{ngl}:{ctx}:{mode}:{flags}:{remain_layers}:{model_vram_est:.1f}:{applied_vram:.1f}:{blocks}\n"
+        _bat_write(res)
+        return
+
+    # Giant MoE (>RAM or PLE such as Qwen3.8-Flash-Next, GLM-5.3-Flash, Qwen3-122B) via -cmoe + mmap streaming
+    is_generic_moe_offload = (
+        expert_count > 1 and moe_exps_gb >= 4.0 and size_gb > max(8.0, gpu_total_budget - 0.5)
+    )
+    if is_giant_moe_ple or is_generic_moe_offload:
+        if arch.startswith("qwen"):
+            sampling = "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0"
+        elif arch in ("deepseek2", "glm5-next", "glm4moe", "glm4moe_lite") or "glm" in fname_low:
+            sampling = "--temp 1.0 --top-p 0.95"
+        else:
+            sampling = ""
+        samp_tail = f" {sampling}" if sampling else ""
+        is_swift = "swift" in fname_low
+        is_flash_iq1 = ("flash-next" in fname_low and "ud-iq1_s" in fname_low)
+        if is_flash_iq1:
+            base_nonexp_vram = 5.2
+        elif is_swift and "flash-next" in fname_low:
+            base_nonexp_vram = 4.9
+        elif moe_nonexp_gb >= 0.8:
+            base_nonexp_vram = moe_nonexp_gb
+        else:
+            base_nonexp_vram = 5.2
+
+        moe_tag = "MoE+PLE" if is_giant_moe_ple else "MoE"
+        if is_giant_moe_ple:
+            lazy_flags = "-lm mmap -lzm on"
+        elif size_gb >= 28.0:
+            lazy_flags = "-lm mmap -lzm on -nr -cram 512"
+        else:
+            lazy_flags = "-lm mmap -nr -cram 512"
+        safe_vram_pool = min(gpu_total_budget, max(1.0, total_vram - 1.0)) if total_vram > 0.5 else 0.0
+
+        def _calc_auto_cache_mib(kv_res_gb: float, margin_gb: float = 1.4) -> int:
+            if is_flash_iq1:
+                c_mib = min(3072, max(1024, int(max(1.0, gpu_total_budget - 6.0) * 1024)))
+                if total_vram >= 11.9:
+                    extra_cache = max(0, int((free_vram - 10.0) * 1024))
+                    c_mib = min(4096, c_mib + extra_cache)
+                    if os.environ.get("QIDONG_EXPERT_MIB") == "4096":
+                        c_mib = 4096
+                return c_mib
+            if is_swift and "flash-next" in fname_low:
+                return min(3584, max(1024, int(max(1.0, gpu_total_budget - 5.6) * 1024)))
+            avail_gb = safe_vram_pool - base_nonexp_vram - kv_res_gb - margin_gb
+            raw_mib = int(max(0.0, avail_gb) * 1024)
+            step_mib = (raw_mib // 256) * 256
+            cap_mib = int(moe_exps_gb * 1024) if moe_exps_gb > 0.5 else 6144
+            return min(cap_mib, max(1024, step_mib)) if avail_gb >= 0.75 else max(0, step_mib)
+
+        if total_vram <= 0.5 or str(choice) == "5":
+            ngl = 0
+            ctx = 16384
+            applied_vram = 0.0
+            model_vram_est = 0.0
+            remain_layers = blocks
+            flags = f"{lazy_flags} -ctk q8_0 -ctv q8_0{samp_tail}"
+            mode = f"{moe_tag} Pure RAM ({ctx} ctx - mmap Streaming - {opt_label})"
+        elif str(choice) == "1":
+            if not is_giant_moe_ple and safe_vram_pool < base_nonexp_vram + 0.8:
+                ctx = 8192
+                kv_res = _estimate_kv_gb(ctx, blocks, is_mla, False)
+                ngl = min(blocks - 2, max(1, int(max(0.5, safe_vram_pool - kv_res - 0.6) / max(0.05, base_nonexp_vram / blocks))))
+                model_vram_est = round(min(total_vram, ngl * (base_nonexp_vram / blocks)), 1)
+                applied_vram = round(min(total_vram, model_vram_est + kv_res + 0.4), 1)
+                remain_layers = max(0, blocks - ngl)
+                flags = f"-cmoe {lazy_flags} -ctk q8_0 -ctv q8_0{samp_tail}"
+                mode = f"{moe_tag} Low VRAM Safety ({ctx} ctx - GPU {ngl}/{blocks}L - {opt_label})"
+            else:
+                ngl = 99
+                if is_flash_iq1 or (is_swift and "flash-next" in fname_low):
+                    ctx = 32768 if gpu_total_budget >= 8.5 else 16384
+                    kv_res = 1.0
+                else:
+                    headroom_after_nonexp = safe_vram_pool - base_nonexp_vram
+                    if is_mla:
+                        ctx = 16384 if size_gb >= 70.0 else (32768 if headroom_after_nonexp >= 2.8 else 16384)
+                        kv_res = _estimate_kv_gb(ctx, blocks, True, False)
+                    else:
+                        ctx = 32768 if headroom_after_nonexp >= 5.2 else 16384
+                        kv_res = 1.1 if ctx >= 32768 else 0.7
+                moe_cache = _calc_auto_cache_mib(kv_res_gb=kv_res, margin_gb=1.2 if is_mla else 1.6)
+                model_vram_est = round(min(total_vram, base_nonexp_vram + moe_cache / 1024.0), 1)
+                applied_vram = round(min(total_vram, model_vram_est + kv_res + 0.3), 1)
+                remain_layers = 0
+                cache_part = f"--moe-cache-mib {moe_cache} " if moe_cache >= 256 else ""
+                flags = f"-cmoe {cache_part}{lazy_flags} -ctk q8_0 -ctv q8_0{samp_tail}"
+                mode = f"{moe_tag} Hybrid ({ctx} ctx - {moe_cache}M MoE Cache - mmap Streaming - {opt_label})"
+        elif str(choice) == "2":
+            if not is_giant_moe_ple and safe_vram_pool < base_nonexp_vram + 0.5:
+                ctx = 32768 if avail_ram_budget >= 16.0 else 16384
+                ngl = min(blocks - 1, max(1, int(max(0.5, safe_vram_pool - 0.5) / max(0.05, base_nonexp_vram / blocks))))
+                model_vram_est = round(min(total_vram, ngl * (base_nonexp_vram / blocks)), 1)
+                applied_vram = round(min(total_vram, model_vram_est + 0.4), 1)
+                remain_layers = max(0, blocks - ngl)
+                flags = f"-cmoe {lazy_flags} -nkvo -ctk q8_0 -ctv q8_0{samp_tail}"
+                mode = f"{moe_tag} Long Ctx Low VRAM ({ctx} ctx - {ngl}/{blocks}L - KV in RAM - {opt_label})"
+            else:
+                ngl = 99
+                moe_cache = _calc_auto_cache_mib(kv_res_gb=0.0, margin_gb=1.2)
+                ctx = 65536 if (is_mla and avail_ram_budget >= 16.0 and not is_giant_moe_ple) else (49152 if avail_ram_budget >= 18.0 else 32768)
+                model_vram_est = round(min(total_vram, base_nonexp_vram + moe_cache / 1024.0), 1)
+                applied_vram = round(min(total_vram, model_vram_est + 0.5), 1)
+                remain_layers = 0
+                cache_part = f"--moe-cache-mib {moe_cache} " if moe_cache >= 256 else ""
+                flags = f"-cmoe {cache_part}{lazy_flags} -nkvo -ctk q8_0 -ctv q8_0{samp_tail}"
+                mode = f"{moe_tag} Long Context ({ctx} ctx - KV in RAM - {moe_cache}M Cache - {opt_label})"
+        elif str(choice) == "3":
+            reserved_free = min(4.2 if opt in ("1", "2") else 4.8, round(total_vram * 0.4, 1))
+            budget3 = min(safe_vram_pool, round(max(1.5, total_vram - reserved_free), 1))
+            ctx = 16384
+            if not is_giant_moe_ple and budget3 < base_nonexp_vram + 0.5:
+                ngl = min(blocks - 1, max(1, int(max(0.5, budget3 - 0.5) / max(0.05, base_nonexp_vram / blocks))))
+                model_vram_est = round(min(total_vram, ngl * (base_nonexp_vram / blocks)), 1)
+                applied_vram = round(min(total_vram, model_vram_est + 0.4), 1)
+                remain_layers = max(0, blocks - ngl)
+                flags = f"-cmoe {lazy_flags} -nkvo -ctk q4_0 -ctv q4_0{samp_tail}"
+            else:
+                ngl = 99
+                moe_cache = min(1024, max(0, int((max(0.0, budget3 - 0.6 - base_nonexp_vram)) * 1024) // 256 * 256))
+                model_vram_est = round(min(total_vram, base_nonexp_vram + moe_cache / 1024.0), 1)
+                applied_vram = round(min(total_vram, model_vram_est + 0.5), 1)
+                remain_layers = 0
+                cache_part = f"--moe-cache-mib {moe_cache} " if moe_cache >= 256 else ""
+                flags = f"-cmoe {cache_part}{lazy_flags} -nkvo -ctk q4_0 -ctv q4_0{samp_tail}"
+            mode = f"{moe_tag} Balanced ({ctx} ctx - ~{reserved_free:.1f}G VRAM Reserved - mmap - {opt_label})"
+        elif str(choice) == "4":
+            target_str = str(target_vram).strip().lower() if target_vram else "6.0"
+            m_num = re.search(r"(\d+(?:\.\d+)?)", target_str)
+            target = float(m_num.group(1)) if m_num else 6.0
+            max_safe = round(max(2.0, gpu_total_budget - 0.2), 1)
+            applied_vram = round(min(max(2.0, target), max_safe), 1)
+            min_gpu_need = max(2.5, base_nonexp_vram + 0.5)
+            if applied_vram < min_gpu_need:
                 ngl = 0
                 model_vram_est = 0.0
                 remain_layers = blocks
-                flags = f"-lm mmap -lzm on -nkvo -ctk q8_0 -ctv q8_0 {sampling}"
-                mode = f"MoE+PLE Low VRAM Fallback RAM ({applied_vram}G Cap - SSD mmap - {opt_label})"
+                flags = f"{lazy_flags} -nkvo -ctk q8_0 -ctv q8_0{samp_tail}"
+                mode = f"{moe_tag} Low VRAM Fallback RAM ({applied_vram}G Cap - mmap - {opt_label})"
             else:
                 ngl = 99
-                moe_cache = max(0, int((applied_vram - 4.5) * 1024))
+                moe_cache = (max(0, int((applied_vram - base_nonexp_vram - 0.5) * 1024)) // 256) * 256
                 model_vram_est = applied_vram
                 remain_layers = 0
                 cache_flag = f"--moe-cache-mib {moe_cache} " if moe_cache >= 256 else ""
-                flags = f"-cmoe {cache_flag}-lm mmap -lzm on -nkvo -ctk q8_0 -ctv q8_0 {sampling}"
-                mode = f"MoE+PLE Custom VRAM ({applied_vram}G Cap - {moe_cache}M Cache - SSD mmap - {opt_label})"
+                flags = f"-cmoe {cache_flag}{lazy_flags} -nkvo -ctk q8_0 -ctv q8_0{samp_tail}"
+                mode = f"{moe_tag} Custom VRAM ({applied_vram}G Cap - {moe_cache}M Cache - mmap - {opt_label})"
             ctx = 16384
         else:
             ngl = 99
-            ctx = 32768
-            model_vram_est = 8.2
-            applied_vram = 9.2
+            ctx = 16384
+            moe_cache = _calc_auto_cache_mib(kv_res_gb=0.8, margin_gb=1.4)
+            model_vram_est = round(min(total_vram, base_nonexp_vram + moe_cache / 1024.0), 1)
+            applied_vram = round(min(total_vram, model_vram_est + 0.8), 1)
             remain_layers = 0
-            flags = f"-cmoe --moe-cache-mib 3072 -lm mmap -lzm on -ctk q8_0 -ctv q8_0 {sampling}"
-            mode = f"MoE+PLE Default Hybrid ({ctx} ctx - SSD mmap - {opt_label})"
+            cache_part = f"--moe-cache-mib {moe_cache} " if moe_cache >= 256 else ""
+            flags = f"-cmoe {cache_part}{lazy_flags} -ctk q8_0 -ctv q8_0{samp_tail}"
+            mode = f"{moe_tag} Default Hybrid ({ctx} ctx - {moe_cache}M Cache - mmap - {opt_label})"
         res = f"{ngl}:{ctx}:{mode}:{flags}:{remain_layers}:{model_vram_est:.1f}:{applied_vram:.1f}:{blocks}\n"
         _bat_write(res)
         return
@@ -903,22 +1363,40 @@ def print_resource_banner(
 
     nkvo = "-nkvo" in extra_flags
     is_cmoe = "-cmoe" in extra_flags
+    m_ncmoe = re.search(r"-ncmoe\s+(\d+)", extra_flags)
+    ncmoe_layers = int(m_ncmoe.group(1)) if m_ncmoe else 0
+    is_ncmoe = ncmoe_layers > 0 and ngl > 0
     moe_cache_gb = 0.0
     if is_cmoe:
         m_cache = re.search(r"--moe-cache-mib\s+(\d+)", extra_flags)
         if m_cache:
             moe_cache_gb = round(int(m_cache.group(1)) / 1024.0, 2)
 
-    bytes_per_tok = max(20, total_blocks) * (4608 if "q4_0" in extra_flags else 8704)
-    if is_cmoe:
+    _, _, _, real_nonexp_gb, real_exps_gb, real_moe_blks, is_mla = read_gguf_full_profile(filepath)
+    if is_mla:
+        kv_gb = _estimate_kv_gb(ctx, total_blocks, is_mla=True, is_q4=("q4_0" in extra_flags))
+    elif is_cmoe:
         kv_gb = round((ctx / 32768.0) * (0.65 if "q4_0" in extra_flags else 1.1), 2)
     else:
-        kv_gb = round((ctx * bytes_per_tok) / (1024**3), 2)
+        kv_gb = _estimate_kv_gb(ctx, total_blocks, is_mla=False, is_q4=("q4_0" in extra_flags))
 
-    if is_cmoe and ngl > 0:
+    if is_ncmoe:
+        eff_moe = max(1, real_moe_blks or max(1, total_blocks - 1))
+        base_nonexp = real_nonexp_gb if real_nonexp_gb >= 0.5 else 1.5
+        gpu_moe_layers = max(0, total_blocks - ncmoe_layers)
+        gb_per_moe = (real_exps_gb / eff_moe) if real_exps_gb > 0.1 else 0.35
         gpu_layers = total_blocks
         cpu_layers = 0
-        gpu_weights = round(5.2 + moe_cache_gb, 2)
+        gpu_weights = round(min(size_gb, base_nonexp + min(eff_moe, gpu_moe_layers) * gb_per_moe), 2)
+        cpu_weights = round(max(0.0, size_gb - gpu_weights), 2)
+        cuda_scratch = 0.35
+        model_vram_total = round(gpu_weights + (0.0 if nkvo else kv_gb) + cuda_scratch, 1)
+        model_ram_total = round(cpu_weights + (kv_gb if nkvo else 0.0) + 0.5, 1)
+    elif is_cmoe and ngl > 0:
+        gpu_layers = total_blocks
+        cpu_layers = 0
+        base_nonexp = real_nonexp_gb if real_nonexp_gb >= 0.8 else 5.2
+        gpu_weights = round(base_nonexp + moe_cache_gb, 2)
         cpu_weights = round(max(0.0, size_gb - gpu_weights), 2)
         cuda_scratch = 0.6
         model_vram_total = round(gpu_weights + (0.0 if nkvo else kv_gb) + cuda_scratch, 1)
@@ -965,13 +1443,18 @@ def print_resource_banner(
 
     kv_vram_desc = "0.00 GB (Offloaded to System RAM via -nkvo)" if nkvo else f"{kv_gb:.2f} GB (Resident in VRAM)"
     kv_ram_desc = f"{kv_gb:.2f} GB (Resident in System RAM)" if nkvo else "0.00 GB (Resident in GPU VRAM)"
-    gpu_w_desc = (
-        f"Non-expert layers + {moe_cache_gb:.1f} GB MoE cache in VRAM"
-        if is_cmoe
-        else f"{gpu_layers}/{total_blocks} layers on GPU, {offload_pct}%"
-    )
-    cpu_w_label = "MoE Experts   " if is_cmoe else "CPU Layers    "
-    cpu_w_desc = "CPU P-cores + SSD mmap streaming (-lm mmap)" if is_cmoe else f"{cpu_layers} layers on CPU"
+    if is_ncmoe:
+        gpu_w_desc = f"All non-expert layers + {max(0, total_blocks - ncmoe_layers)}/{total_blocks} MoE layers in VRAM"
+        cpu_w_label = "RAM MoE Experts"
+        cpu_w_desc = f"CPU P-cores + {ncmoe_layers} MoE expert layers ({'RAM-resident -lm none' if '-lm none' in extra_flags else 'mmap streaming'})"
+    elif is_cmoe:
+        gpu_w_desc = f"Non-expert layers + {moe_cache_gb:.1f} GB MoE cache in VRAM"
+        cpu_w_label = "MoE Experts   "
+        cpu_w_desc = "CPU P-cores + mmap streaming (-lm mmap)"
+    else:
+        gpu_w_desc = f"{gpu_layers}/{total_blocks} layers on GPU, {offload_pct}%"
+        cpu_w_label = "CPU Layers    "
+        cpu_w_desc = f"{cpu_layers} layers on CPU"
 
     lines = [
         "",

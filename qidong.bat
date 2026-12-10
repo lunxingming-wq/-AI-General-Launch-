@@ -89,6 +89,7 @@ if not exist "%~dp0llama-server.exe" (
         if exist "%%~fL\llama-server.exe" set "LLAMA_DIR=%%~fL"
     )
 )
+if "!LLAMA_DIR:~-1!"=="\" set "LLAMA_DIR=!LLAMA_DIR:~0,-1!"
 set "PATH=%LLAMA_DIR%;%PATH%"
 for /d %%C in ("%~dp0cudart-llama-bin-*") do set "PATH=%%~fC;!PATH!"
 
@@ -327,10 +328,10 @@ if "!s_choice!"=="4" goto CUSTOM_VRAM_MENU
 goto APPLY_STRATEGY
 
 :OVERSIZED_MENU
-echo Large model detected ^(!MODEL_SIZE!^). Available hybrid / MoE+PLE strategies:
+echo Large / MoE model detected ^(!MODEL_SIZE!^). Available hybrid strategies:
 echo.
-echo [1] Max GPU Acceleration / MoE+PLE Hybrid ^(32K ctx / GPU layers or MoE cache / SSD mmap^)
-echo [2] Model in VRAM + KV Cache in RAM ^(32K-48K long context, KV in RAM^)
+echo [1] Max GPU Acceleration / Adaptive MoE ^(GPU layers, -ncmoe RAM, or -cmoe mmap^)
+echo [2] Model in VRAM + KV Cache in RAM ^(32K-64K long context, KV in RAM^)
 echo [3] Balanced Hybrid Mode ^(Reserves ~4-5GB VRAM for foreground apps^)
 echo [4] Custom VRAM Cap Mode ^(Enter exact VRAM limit in GB^)
 echo [5] Pure RAM Extreme Mode ^(0 VRAM Used + SSD mmap^)
