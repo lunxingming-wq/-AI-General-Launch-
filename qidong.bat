@@ -388,11 +388,24 @@ goto APPLY_STRATEGY
 
 :APPLY_STRATEGY
 set "QIDONG_EXPERT_MIB="
+set "QIDONG_COMPARE_CACHE="
+:SELECT_PARALLEL
+echo.
+echo Choose parallel generation slots ^(1, 2, 3, or 4^). Multiple slots share model ^& context.
+set "PARALLEL_SLOTS=1"
+set /p PARALLEL_SLOTS=Enter slots ^(Enter for 1, 0 to go back^):
+if defined PARALLEL_SLOTS set "PARALLEL_SLOTS=!PARALLEL_SLOTS: =!"
+if "!PARALLEL_SLOTS!"=="0" goto SELECT_STRATEGY
+for %%S in (1 2 3 4) do if "!PARALLEL_SLOTS!"=="%%S" goto CALC_CURRENT_STRATEGY
+echo [Tip] Please enter an integer between 1 and 4.
+goto SELECT_PARALLEL
+
 :CALC_CURRENT_STRATEGY
+set "NGL="
 echo.
 echo Calculating optimal layer offload and context capacity...
 if not defined TARGET_VRAM set "TARGET_VRAM=0.0"
-for /f "usebackq tokens=1,2,3,4,5,6,7,8 delims=:" %%A in (`""%PYTHON%" "%~dp0model_manager.py" --calc-strategy "!MODEL!" "!s_choice!" "!IS_OVERSIZED!" "!TARGET_VRAM!" "!opt_choice!"" 2^>nul`) do (
+for /f "usebackq tokens=1,2,3,4,5,6,7,8 delims=:" %%A in (`""%PYTHON%" "%~dp0model_manager.py" --calc-strategy "!MODEL!" "!s_choice!" "!IS_OVERSIZED!" "!TARGET_VRAM!" "!opt_choice!" "!PARALLEL_SLOTS!""`) do (
     set "NGL=%%A"
     set "CTX=%%B"
     set "MODE=%%C"
@@ -402,8 +415,15 @@ for /f "usebackq tokens=1,2,3,4,5,6,7,8 delims=:" %%A in (`""%PYTHON%" "%~dp0mod
     set "APPLIED_VRAM=%%G"
     set "TOTAL_BLOCKS=%%H"
 )
-if not defined NGL set "NGL=99"
-if not defined CTX set "CTX=16384"
+set "QIDONG_REFRESH_PROFILE="
+if not defined NGL (
+    set "QIDONG_RESTART="
+    echo Cannot fit or calculate this configuration. Select a different strategy.
+    pause
+    goto SELECT_STRATEGY
+)
+set /a SLOT_CTX=CTX/PARALLEL_SLOTS
+echo Total context !CTX!, !PARALLEL_SLOTS! slots, !SLOT_CTX! tokens per slot.
 if not defined MODE set "MODE=Default Hybrid Mode"
 if not defined EXTRA_FLAGS set "EXTRA_FLAGS="
 if "!EXTRA_FLAGS!"=="-" set "EXTRA_FLAGS="
@@ -421,7 +441,10 @@ echo  * Context    : !CTX! Tokens  ^|  CPU Policy: !CPU_DESC!
 echo  * Extra Flags: !EXTRA_FLAGS!
 echo ------------------------------------------------------------
 set "CACHE_OPTION="
-if "!s_choice!"=="1" if /i not "!MODEL:UD-IQ1_S=!"=="!MODEL!" if /i not "!MODEL:Flash-Next=!"=="!MODEL!" if not "!EXTRA_FLAGS:--moe-cache-mib=!"=="!EXTRA_FLAGS!" set "CACHE_OPTION=1"
+if "!s_choice!"=="1" if not "!EXTRA_FLAGS:--moe-cache-mib=!"=="!EXTRA_FLAGS!" set "CACHE_OPTION=1"
+echo [R] Recheck available memory and recalculate. [P] Change slot count.
+if defined CACHE_OPTION echo [B] Benchmark 3 vs 4 GiB on launch when both fit.
+if defined QIDONG_COMPARE_CACHE echo Benchmark requested. Requires 4096 MiB in the calculated flags.
 if defined CACHE_OPTION echo [4] Recalculate with 4096 MiB MoE expert cache
 echo [1] Confirm strategy and continue ^(Enter for default^)
 echo [0] Back to re-select strategy
@@ -429,14 +452,30 @@ echo ============================================================
 set "strat_confirm="
 set /p strat_confirm=Confirm ^(default 1^): 
 if defined strat_confirm set "strat_confirm=!strat_confirm: =!"
+if /i "!strat_confirm!"=="B" if defined CACHE_OPTION (
+    set "QIDONG_EXPERT_MIB=4096"
+    set "QIDONG_COMPARE_CACHE=1"
+    goto CALC_CURRENT_STRATEGY
+)
+if /i "!strat_confirm!"=="R" (
+    set "QIDONG_REFRESH_PROFILE=1"
+    goto CALC_CURRENT_STRATEGY
+)
+if /i "!strat_confirm!"=="P" goto SELECT_PARALLEL
 if "!strat_confirm!"=="4" if defined CACHE_OPTION (
+    set "QIDONG_COMPARE_CACHE="
     set "QIDONG_EXPERT_MIB=4096"
     goto CALC_CURRENT_STRATEGY
 )
 if "!strat_confirm!"=="0" (
+    set "QIDONG_RESTART="
     set "s_choice="
     set "TARGET_VRAM="
     goto SELECT_STRATEGY
+)
+if defined QIDONG_RESTART (
+    set "QIDONG_RESTART="
+    goto START
 )
 goto SELECT_TEMPLATE
 
@@ -531,16 +570,7 @@ if not "!limit_choice!"=="1" if not "!limit_choice!"=="2" if not "!limit_choice!
     if "!test_num!"=="!limit_choice!" set "N_PREDICT=!limit_choice!"
 )
 
-:SELECT_PARALLEL
-echo.
-echo Choose parallel generation slots ^(1, 2, 3, or 4^). Multiple slots share model ^& context.
-set "PARALLEL_SLOTS=1"
-set /p PARALLEL_SLOTS=Enter slots ^(Enter for 1, 0 to go back^): 
-if defined PARALLEL_SLOTS set "PARALLEL_SLOTS=!PARALLEL_SLOTS: =!"
-if "!PARALLEL_SLOTS!"=="0" goto SELECT_LIMIT
-for %%S in (1 2 3 4) do if "!PARALLEL_SLOTS!"=="%%S" goto PARALLEL_READY
-echo [Tip] Please enter an integer between 1 and 4.
-goto SELECT_PARALLEL
+goto PARALLEL_READY
 
 :PARALLEL_READY
 if defined REMOTE_PENDING (
@@ -555,7 +585,7 @@ echo [R] Remote Access Settings    [0] Back to Parallel Slots
 set "access_choice="
 set /p access_choice=Select access mode: 
 if defined access_choice set "access_choice=!access_choice: =!"
-if "!access_choice!"=="0" goto SELECT_PARALLEL
+if "!access_choice!"=="0" goto SELECT_LIMIT
 if /i "!access_choice!"=="R" (
     "%PYTHON%" "%~dp0remote_access.py" menu --select-for-launch
     if "!errorlevel!"=="6" goto USE_TUNNEL
@@ -689,7 +719,10 @@ echo ============================================================
 set "restart_choice="
 set /p restart_choice=Select option ^(default 0^): 
 if defined restart_choice set "restart_choice=!restart_choice: =!"
-if "!restart_choice!"=="1" goto START
+if "!restart_choice!"=="1" (
+    set "QIDONG_RESTART=1"
+    goto CALC_CURRENT_STRATEGY
+)
 if "!restart_choice!"=="2" goto SELECT_TEMPLATE
 if "!restart_choice!"=="3" goto SELECT_STRATEGY
 if "!restart_choice!"=="4" goto SELECT_OPTIMIZE

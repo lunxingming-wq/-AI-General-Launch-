@@ -5,7 +5,7 @@
 # qidong — llama.cpp Smart Windows Launcher
 
 An out-of-the-box **Windows Local LLM (`GGUF` / `llama.cpp`) Launcher & Hardware Resource Orchestrator**.
-Double-click `qidong.bat`, then walk through the interactive wizard (Model → Cleanup & Game Exemption → Strategy → Role → Length, Parallel Slots & Access Mode) to launch the inference engine and Web UI automatically.
+Double-click `qidong.bat`, then walk through the interactive wizard (Model → Cleanup & Game Exemption → Strategy & Parallel Slots → Role → Length & Access Mode) to launch the inference engine and Web UI automatically.
 
 ---
 
@@ -26,6 +26,12 @@ Double-click `qidong.bat`, then walk through the interactive wizard (Model → C
 | **Regional Remote Access & Launch-With-Tunnel** | `remote_access.py` (`[R]` in menu) detects LAN / Tailscale / EasyTier / ZeroTier endpoints, optionally fetches region-appropriate tools, can **launch Cloudflare Quick Tunnel together with the model** (`launch-model`), and automatically bypasses Clash/TUN Fake-IP (`198.18.0.0/15`) via the active physical NIC over HTTP/2 |
 
 ---
+
+### Adaptive allocation
+
+Choose one to four slots before confirming the strategy. The launcher reads the GGUF architecture, expert tensors, attention dimensions and trained context limit, then budgets total context against current memory. The summary shows the expected tokens per slot. The engine reports its actual allocation during loading. Missing attention metadata uses a size estimate. When only the display adapter capacity is available, the reported free VRAM is marked as estimated.
+
+Press **R** on the strategy summary to reread the model profile and available memory, or **P** to change the slot count. Hardware budgets are calculated again on launch setup and restart. For expert-cache strategies, **4** requests up to 4096 MiB within budget. **B** compares 3072 and 4096 MiB when both fit, using identical local generation requests before launching with the faster measured setting. This takes two extra model loads and applies to the current launch. A confirmed startup allocation failure triggers one smaller retry. An unsupported tokenizer or architecture is reported separately.
 
 ## Requirements
 
@@ -50,7 +56,7 @@ Double-click `qidong.bat`, then walk through the interactive wizard (Model → C
    - **Cross-Drive Zero-Copy Loading**: open `model_dirs.txt` and add absolute paths to existing model folders on any drive (e.g., `D:\AI\Models`, `E:\GGUF-Library`), one path per line.
 4. **Install Optional Web Hub Dependencies (`[I]`)**:
    - Press `I` in the main menu to run `pip install -r requirements.txt` (lets you pick Official PyPI or China Tsinghua Mirror).
-5. **Select a model and follow the interactive wizard** (Model → Optimization & Game Exemption → Strategy → Role → Length, Parallel Slots & Local/Tunnel Access).
+5. **Select a model and follow the interactive wizard** (Model → Optimization & Game Exemption → Strategy & Parallel Slots → Role → Length & Local/Tunnel Access).
 
 ---
 
@@ -116,9 +122,8 @@ python ai_cpu_policy.py --detect-bat          # Inspect detected hybrid P/E-core
 2. **VRAM/RAM Optimization**: `[1]` Fast Deep Cleanup / `[2]` Aggressive Cleanup (reads `cleanup_apps.txt` & auto-relaunches closed standalone apps on exit) / `[3]` Gentle RAM Trim / `[4]` Skip. If an active foreground game is detected, offers one-key game exemption.
 3. **Execution Strategy**: `[1]` Full-Speed VRAM / Adaptive MoE Hybrid (`-ncmoe` RAM-resident or `-cmoe -lm mmap`) / `[2]` VRAM Model + RAM KV (`-nkvo`) / `[3]` Balanced / `[4]` Custom VRAM Cap / `[5]` Pure RAM (CPU-only PCs automatically fall back safely to `-ngl 0`).
 4. **Role Preset**: Choose preset from `role_setting.txt`, `N` (Native Default / No Role), `E` (Temporary Custom Role), or `M` (Role Manager).
-5. **Max Output Length, Parallel Slots & Access Mode**:
+5. **Max Output Length & Access Mode**:
    - Length: `1500` / `3000` / `7500` / `12000` / `-1` (Unlimited, default — recommended for thinking models) or custom integer.
-   - Parallel Slots (`-np`): `1`, `2`, `3`, or `4` concurrent streams.
    - Access Mode: `[1]` Local / LAN (default) or `[2]` Launch together with Cloudflare Quick Tunnel (`[R]` to configure).
 
 | Endpoint | URL |

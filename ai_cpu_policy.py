@@ -449,12 +449,29 @@ def watch(engine_pid, ready_name):
         close(engine)
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from adaptive_policy import lower_memory_plan, spawn_engine
+
+
 def run(command):
+    report = {}
+    code = _run_once(command, report)
+    if "reader" in report:
+        report["reader"].join()
+    if code and report.get("oom") and not report.get("ready") and not report.get("incompatible"):
+        retry = lower_memory_plan(report["command"])
+        if retry != report["command"]:
+            print("[Engine] Startup allocation failed. Retrying once with a smaller memory budget.", flush=True)
+            return _run_once(retry, {"retry": True})
+    return code
+
+
+def _run_once(command, report):
     if not command:
         return 1
     # On non-hybrid CPUs (no distinct E-cores), launch directly without foreground affinity pinning.
     if not (IS_HYBRID and P_CORES and E_CORES):
-        proc = subprocess.Popen(command)
+        proc = spawn_engine(command, report)
         try:
             return proc.wait()
         except KeyboardInterrupt:
@@ -466,7 +483,7 @@ def run(command):
     orig_mask = mask(CURRENT)
     if not set_mask(CURRENT, P_CORES):
         # Fallback cleanly if OS restricts affinity mutation
-        return subprocess.Popen(command).wait()
+        return spawn_engine(command, report).wait()
 
     name = "Local\\qidong_ready_" + uuid.uuid4().hex
     ready = api(kernel, "CreateEventW", HANDLE, ct.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR)(None, True, False, name)
@@ -476,7 +493,7 @@ def run(command):
         raise ct.WinError(ct.get_last_error())
     proc = None
     try:
-        proc = subprocess.Popen(command)
+        proc = spawn_engine(command, report)
         set_mask(CURRENT, E_CORES)
         while proc.poll() is None:
             api(kernel, "ResetEvent", wt.BOOL, HANDLE)(ready)
