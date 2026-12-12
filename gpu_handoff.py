@@ -38,7 +38,7 @@ def _check_engine(original=None):
     if not isinstance(info, dict) or not isinstance(info.get("original"), str):
         raise ValueError("Invalid engine manifest.")
     current = _original(original or info["original"])
-    if current != Path(info["original"]) or _fingerprint(current) != info.get("sha256"):
+    if current != Path(info["original"]).resolve() or _fingerprint(current) != info.get("sha256"):
         raise ValueError("The standard engine changed. Rebuild its matching handoff variant.")
     return ENGINE / "llama-server-idle.exe"
 
@@ -83,6 +83,18 @@ def main():
     return 0
 
 
+def _profile_enabled(args):
+    # Only the dynamic cache tracks expert visits. Draft models share the process.
+    cache = "0"
+    for i, arg in enumerate(args):
+        key, sep, value = arg.partition("=")
+        if key in ("--model-draft", "-md", "--draft-model"):
+            return False
+        if key == "--moe-cache-mib":
+            cache = value if sep else args[i + 1] if i + 1 < len(args) else "0"
+    return bool(re.fullmatch(r"[0-9]+", cache) and cache.strip("0"))
+
+
 def prepare(command):
     env = os.environ.copy()
     for key in ("QIDONG_GPU_LEASE", "QIDONG_EXPERT_PROFILE", "QIDONG_IDLE_EVENT"):
@@ -101,7 +113,7 @@ def prepare(command):
     state = Path(env["LOCALAPPDATA"]) / "qidong" / "gpu-handoff"
     state.mkdir(parents=True, exist_ok=True)
     env["QIDONG_GPU_LEASE"] = str(state / "gpu.lock")
-    if "--moe-cache-mib" in args and not any(x in args for x in ("--model-draft", "-md")):
+    if _profile_enabled(args):
         model = Path(args[args.index("-m") + 1]).resolve()
         part = re.fullmatch(r"(.+)-\d{5}-of-(\d{5})\.gguf", model.name, re.I)
         files = [model] if not part else [
@@ -111,6 +123,8 @@ def prepare(command):
             st = f.stat()
             fingerprint.update(f"{os.path.normcase(str(f))}\0{st.st_size}\0{st.st_mtime_ns}\0".encode("utf-8"))
         env["QIDONG_EXPERT_PROFILE"] = str(state / (fingerprint.hexdigest() + ".hot"))
+        print("[G] Hot experts: found a local profile. The engine will validate it on load." if Path(env["QIDONG_EXPERT_PROFILE"]).is_file()
+              else "[G] Hot experts: learning. Generate a reply, then unload with U to save.", flush=True)
     return args, env
 
 

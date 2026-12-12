@@ -15,6 +15,20 @@ Press **C** in the main menu or running model console to open ComfyUI. The [loca
 
 **G** enables optional GPU handoff after installing both patches. Drawing waits for the current reply. **U** requests unloading from the console. After 15 idle minutes the model sleeps until the next chat request. Standard mode remains the default. See the [setup guide and source notices](extensions/README.md).
 
+### Recording hot experts
+
+1. Install the matching [engine and drawing extensions](extensions/README.md). Enable **G** at strategy confirmation. A stock installation leaves handoff off.
+2. Choose recommended strategy **1**. For a fixed split (`-ncmoe`), press **H** to switch to the dynamic cache. Press **H** again to return to automatic placement. Plans that already use `--moe-cache-mib` record automatically. Full GPU, CPU-only, uncached and draft-model runs skip recording.
+3. Generate a reply, then press **U** in the launcher or wait for idle unload. Send another message to the same model. The engine prints `Restored N hot experts` when it actually restores entries. New or changed models need to learn again.
+
+Profiles stay on this computer. Restoring popular experts can reduce cache warm-up, but weights still need to load. Fixed placement may run faster for some workloads. H can shorten the context to fit the cache and returns to automatic placement if even 256 MiB cannot fit.
+
+### Phones and startup checks
+
+The chat page, `/mobile` and `/workspace.html` adapt to the visible browser area when the keyboard opens. In `/mobile`, scrolling up pauses automatic scrolling during generation. Scroll back to the bottom to resume. The **U** shortcut works only in the launcher console.
+
+The launcher checks ports 8080 and 8081 before cleanup and prompts again for invalid model selections. It verifies process creation times during cleanup to avoid terminating unrelated apps after a PID is reused.
+
 ## Key Features
 
 | Module | Capabilities |
@@ -37,7 +51,7 @@ Press **C** in the main menu or running model console to open ComfyUI. The [loca
 
 Choose one to four slots before confirming the strategy. The launcher reads the GGUF architecture, expert tensors, attention dimensions and trained context limit, then budgets total context against current memory. The summary shows the expected tokens per slot. The engine reports its actual allocation during loading. Missing attention metadata uses a size estimate. When only the display adapter capacity is available, the reported free VRAM is marked as estimated.
 
-Press **R** on the strategy summary to reread the model profile and available memory, or **P** to change the slot count. Hardware budgets are calculated again on launch setup and restart. For expert-cache strategies, **4** requests up to 4096 MiB within budget. **B** compares 3072 and 4096 MiB when both fit, using identical local generation requests before launching with the faster measured setting. This takes two extra model loads and applies to the current launch. A confirmed startup allocation failure triggers one smaller retry. An unsupported tokenizer or architecture is reported separately.
+At strategy confirmation, **R** rereads the model and hardware resources. **P** changes the slot count. Restart also recalculates the budget. In the recommended dynamic cache plan, **4** sets a cap in multiples of 256 MiB, subject to available VRAM. Enter keeps the current setting and **A** restores automatic sizing. From 512 MiB, **B** compares the planned size against a smaller size near 75% and chooses the faster measured generation speed. This loads the model twice more. If neither trial yields usable timings, the planned size stays in effect. A startup allocation failure triggers one smaller retry. Unsupported tokenizers and architectures are reported separately.
 
 ## Requirements
 

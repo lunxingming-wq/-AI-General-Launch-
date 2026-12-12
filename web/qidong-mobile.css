@@ -1,0 +1,97 @@
+/* The mobile client and the workspace own the viewport. Let their contents scroll. */
+html:is([data-qidong-view="mobile"], [data-qidong-view="workspace"]) {
+    overflow: hidden;
+    overscroll-behavior: none;
+}
+html:is([data-qidong-view="mobile"], [data-qidong-view="workspace"]) body {
+    position: fixed;
+    inset: var(--qd-top, 0px) 0 auto;
+    height: var(--qd-height, 100dvh);
+    overflow: hidden;
+    padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+}
+[data-qidong-view="workspace"] nav {
+    flex: none;
+    padding-top: max(.45rem, env(safe-area-inset-top));
+}
+[data-qidong-view="workspace"] main { overflow: auto; }
+@media (max-width: 420px) {
+    [data-qidong-view="workspace"] nav { padding-inline: .4rem; gap: .25rem; }
+    [data-qidong-view="workspace"] nav :is(a,button) { font-size: 14px; padding-inline: .35rem; }
+}
+
+[data-qidong-view="mobile"] :is(header,footer,.brand,.btn-icon) { flex: none; }
+[data-qidong-view="mobile"] header { padding-top: max(12px, env(safe-area-inset-top)); gap: 8px; }
+[data-qidong-view="mobile"] footer { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+[data-qidong-view="mobile"] .top-actions { min-width: 0; }
+#role-badge { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-qidong-view="mobile"] :is(#chat-messages, .drawer-list, .m-role-body, .m-role-form) {
+    min-height: 0;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+}
+#chat-messages { overflow-anchor: none; }
+[data-qidong-view="mobile"] :is(.bubble-row, .m-role-head, .m-role-form > *) { flex-shrink: 0; }
+[data-qidong-view="mobile"] :is(.bubble, .bubble-header, .drawer) { max-width: 100%; }
+[data-qidong-view="mobile"] :is(#chat-input, .m-role-form input, .m-role-form textarea) { min-width: 0; font-size: 16px; }
+[data-qidong-view="mobile"] :is(.drawer-overlay,.drawer,.m-role-overlay) {
+    position: absolute;
+    padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
+}
+.m-role-sheet { max-height: 100%; }
+.m-role-form { overflow-y: auto; }
+[data-qd-short][data-qidong-view="mobile"] header,
+[data-qd-short][data-qidong-view="mobile"] footer,
+[data-qd-short][data-qidong-view="workspace"] nav { padding-block: 4px; }
+
+/* Native chat scrolls the document. Move its composer only by the covered area.
+   In a workspace the parent already resizes the iframe, so this area is zero. */
+@media (max-width: 767px), (any-pointer: coarse) {
+    [data-qidong-view="chat"] .chat-screen > .fixed.pointer-events-none.mt-auto {
+        transition-property: none !important;
+    }
+    [data-qidong-view="chat"][data-qd-covered] .chat-screen > .fixed.pointer-events-none.mt-auto {
+        bottom: calc(var(--qd-cover) + 8px) !important;
+    }
+    [data-qidong-view="chat"][data-qd-covered] .chat-screen::after {
+        content: "";
+        flex: none;
+        height: var(--qd-cover);
+    }
+    [data-qidong-view="chat"][data-qd-covered] .chat-screen > .fixed > .text-center.text-balance {
+        margin-bottom: 16px !important;
+    }
+    [data-qidong-view="chat"][data-qd-short] .chat-screen > .fixed > .text-center.text-balance {
+        visibility: hidden;
+    }
+    /* CodeMirror and the textarea otherwise grow to the height of the unoccluded page. */
+    [data-qidong-view="chat"] .conversation-chat-form :is(textarea, .chat-form-input:not(.expanded)) {
+        max-height: clamp(48px, calc(var(--qd-height) * .45), calc(var(--qd-height) - 130px)) !important;
+    }
+    [data-qidong-view="chat"][data-qd-short] .chat-screen > .fixed.pointer-events-none.mt-auto {
+        position: fixed !important;
+        bottom: calc(var(--qd-cover) + 8px) !important;
+        left: 8px;
+        right: 8px;
+    }
+    /* The expanded editor already pads the bottom for the keyboard. */
+    @media (max-width: 767px) {
+        [data-qidong-view="chat"] .chat-screen > .fixed.pointer-events-none.mt-auto:has(.chat-form-input.expanded) {
+            bottom: 0 !important;
+            inset-inline: 0;
+        }
+        [data-qidong-view="chat"] .chat-form-surface:has(.chat-form-input.expanded) {
+            padding-top: max(env(safe-area-inset-top), var(--qd-top));
+        }
+    }
+    [data-qidong-view="chat"] #role-modal-overlay {
+        top: var(--qd-top);
+        bottom: auto;
+        height: var(--qd-height);
+        box-sizing: border-box;
+        padding: 8px;
+    }
+    [data-qidong-view="chat"] #role-modal { max-height: 100%; }
+    #role-modal .role-editor-panel { min-height: 0; overscroll-behavior: contain; }
+    #role-modal .role-field :is(input,textarea) { font-size: 16px; }
+}

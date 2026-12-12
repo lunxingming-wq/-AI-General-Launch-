@@ -102,7 +102,6 @@ for /d %%C in ("%~dp0cudart-llama-bin-*") do set "PATH=%%~fC;!PATH!"
 set "REMOTE_PENDING="
 set "NEED_REOPT=0"
 set "opt_choice=4"
-set "CORE_PID="
 
 rem =====================================================
 rem 1. Model Selection Main Menu
@@ -161,12 +160,22 @@ if "!m_choice!"=="0" (
     exit /b 0
 )
 
-if not defined MODEL_!m_choice! (
-    echo Invalid selection, press any key to choose again...
+set "bad=!m_choice!"
+for /l %%D in (0,1,9) do if defined bad set "bad=!bad:%%D=!"
+if defined bad goto BAD_MODEL
+if "!m_choice:~0,1!"=="0" goto BAD_MODEL
+if !m_choice! GTR !m_count! goto BAD_MODEL
+if not defined MODEL_!m_choice! goto BAD_MODEL
+goto PICK_MODEL
+:BAD_MODEL
+echo Choose a menu letter or a number from 1 to !m_count!.
+goto MODEL_INPUT
+:PICK_MODEL
+if not exist "!MODEL_PATH_%m_choice%!" (
+    echo Model file moved. Press any key to refresh.
     pause >nul
     goto SELECT_MODEL
 )
-
 set "MODEL=!MODEL_PATH_%m_choice%!"
 set "MODEL_NAME=!MODEL_NAME_%m_choice%!"
 set "MODEL_SIZE=!MODEL_SIZE_%m_choice%!"
@@ -212,6 +221,7 @@ if /I "!empty_choice!"=="F" goto MENU_FETCH_ENGINE
 if /I "!empty_choice!"=="C" goto MENU_COMFY
 if /I "!empty_choice!"=="R" goto MENU_REMOTE
 if /I "!empty_choice!"=="I" goto INSTALL_DEPS
+if defined empty_choice if not "!empty_choice!"=="0" goto EMPTY_INPUT
 exit /b 0
 
 :MENU_FETCH_ENGINE
@@ -299,6 +309,8 @@ if not "!opt_choice!"=="1" if not "!opt_choice!"=="2" if not "!opt_choice!"=="3"
     timeout /t 2 >nul 2>nul
     goto SELECT_OPTIMIZE
 )
+call :CHECK_AI_PORTS
+if errorlevel 1 goto SELECT_MODEL
 if "!opt_choice!"=="4" (
     set "NEED_REOPT=0"
     echo.
@@ -405,6 +417,7 @@ if defined input_vram set "TARGET_VRAM=!input_vram!"
 goto APPLY_STRATEGY
 
 :APPLY_STRATEGY
+set "QIDONG_HOT_EXPERTS="
 if not defined QIDONG_GPU_HANDOFF set "QIDONG_GPU_HANDOFF=0"
 set "QIDONG_EXPERT_MIB="
 set "QIDONG_COMPARE_CACHE="
@@ -460,17 +473,40 @@ echo  * VRAM Target: !APPLIED_VRAM! GB  ^|  GPU Layers: !NGL! / !TOTAL_BLOCKS!
 echo  * Context    : !CTX! Tokens  ^|  CPU Policy: !CPU_DESC!
 echo  * Extra Flags: !EXTRA_FLAGS!
 echo ------------------------------------------------------------
-set "CACHE_OPTION="
-if "!s_choice!"=="1" if not "!EXTRA_FLAGS:--moe-cache-mib=!"=="!EXTRA_FLAGS!" set "CACHE_OPTION=1"
+set "CACHE_MIB=0"
+if "!s_choice!"=="1" if defined EXTRA_FLAGS if not "!EXTRA_FLAGS:--moe-cache-mib =!"=="!EXTRA_FLAGS!" (
+    set "cache_tail=!EXTRA_FLAGS:*--moe-cache-mib =!"
+    for /f "tokens=1" %%M in ("!cache_tail!") do set "CACHE_MIB=%%M"
+)
+if defined QIDONG_HOT_EXPERTS if !CACHE_MIB! LEQ 0 (
+    echo Hot cache unavailable for this plan. Returning to automatic placement.
+    goto RESET_HOT_EXPERTS
+)
+set "CAN_SWITCH_HOT=!QIDONG_HOT_EXPERTS!"
+if "!s_choice!"=="1" if defined EXTRA_FLAGS if not "!EXTRA_FLAGS:-ncmoe =!"=="!EXTRA_FLAGS!" set "CAN_SWITCH_HOT=1"
+set "CAN_COMPARE="
+set "CAN_EDIT_CACHE=!QIDONG_EXPERT_MIB!"
+if !CACHE_MIB! GTR 0 set "CAN_EDIT_CACHE=1"
+if !CACHE_MIB! GEQ 512 set "CAN_COMPARE=1"
+if not defined CAN_COMPARE set "QIDONG_COMPARE_CACHE="
 if "!QIDONG_GPU_HANDOFF!"=="1" (
     echo [G] GPU handoff ON. Unload after a reply for drawing or after 15 idle minutes.
 ) else (
     echo [G] GPU handoff OFF. Requires the optional engine and ComfyUI integration.
 )
+if "!QIDONG_GPU_HANDOFF!"=="1" if !CACHE_MIB! GTR 0 echo Hot expert history enabled for this model. Saved locally on unload.
+if defined CAN_SWITCH_HOT (
+    if defined QIDONG_HOT_EXPERTS (
+        echo [H] Dynamic expert cache selected. Press H to restore automatic placement.
+    ) else (
+        echo [H] Fixed experts. Enable G, then press H for dynamic caching and local history.
+    )
+)
 echo [R] Recheck available memory and recalculate. [P] Change slot count.
-if defined CACHE_OPTION echo [B] Benchmark 3 vs 4 GiB on launch when both fit.
-if defined QIDONG_COMPARE_CACHE echo Benchmark requested. Requires 4096 MiB in the calculated flags.
-if defined CACHE_OPTION echo [4] Recalculate with 4096 MiB MoE expert cache
+if defined CAN_EDIT_CACHE echo [4] Edit expert cache ^(now !CACHE_MIB! MiB^). Enter keeps this plan.
+if defined QIDONG_EXPERT_MIB echo     Requested cap !QIDONG_EXPERT_MIB! MiB. Free VRAM may limit it.
+if defined CAN_COMPARE echo [B] Compare !CACHE_MIB! MiB with a smaller cache on launch. Press B again to cancel.
+if defined QIDONG_COMPARE_CACHE echo     Benchmark enabled. The launcher will report speeds and the chosen size.
 echo [1] Confirm strategy and continue ^(Enter for default^)
 echo [0] Back to re-select strategy
 echo ============================================================
@@ -484,38 +520,72 @@ if /i "!strat_confirm!"=="G" (
         "%PYTHON%" "%~dp0gpu_handoff.py" --check
         if not errorlevel 1 set "QIDONG_GPU_HANDOFF=1"
     )
+    if defined QIDONG_HOT_EXPERTS if not "!QIDONG_GPU_HANDOFF!"=="1" goto RESET_HOT_EXPERTS
     goto SHOW_CURRENT_STRATEGY
 )
-if /i "!strat_confirm!"=="B" if defined CACHE_OPTION (
-    set "QIDONG_EXPERT_MIB=4096"
-    set "QIDONG_COMPARE_CACHE=1"
-    goto CALC_CURRENT_STRATEGY
+if /i "!strat_confirm!"=="H" if defined CAN_SWITCH_HOT (
+    if not "!QIDONG_GPU_HANDOFF!"=="1" (
+        echo Enable G first.
+        goto SHOW_CURRENT_STRATEGY
+    )
+    if defined QIDONG_HOT_EXPERTS goto RESET_HOT_EXPERTS
+    set "QIDONG_HOT_EXPERTS=1"
+    goto CHANGE_HOT_EXPERTS
+)
+if /i "!strat_confirm!"=="B" if defined CAN_COMPARE (
+    if defined QIDONG_COMPARE_CACHE (set "QIDONG_COMPARE_CACHE=") else set "QIDONG_COMPARE_CACHE=1"
+    goto SHOW_CURRENT_STRATEGY
 )
 if /i "!strat_confirm!"=="R" (
     set "QIDONG_REFRESH_PROFILE=1"
     goto CALC_CURRENT_STRATEGY
 )
 if /i "!strat_confirm!"=="P" goto SELECT_PARALLEL
-if "!strat_confirm!"=="4" if defined CACHE_OPTION (
-    set "QIDONG_COMPARE_CACHE="
-    set "QIDONG_EXPERT_MIB=4096"
-    goto CALC_CURRENT_STRATEGY
-)
+if "!strat_confirm!"=="4" if defined CAN_EDIT_CACHE goto EDIT_EXPERT_CACHE
 if "!strat_confirm!"=="0" (
     set "QIDONG_RESTART="
     set "s_choice="
     set "TARGET_VRAM="
     goto SELECT_STRATEGY
 )
+if defined strat_confirm if not "!strat_confirm!"=="1" goto SHOW_CURRENT_STRATEGY
 if defined QIDONG_RESTART (
     set "QIDONG_RESTART="
     goto START
 )
 goto SELECT_TEMPLATE
 
-rem =====================================================
-rem 4. Role Preset Selection
-rem =====================================================
+:RESET_HOT_EXPERTS
+set "QIDONG_HOT_EXPERTS="
+:CHANGE_HOT_EXPERTS
+set "QIDONG_EXPERT_MIB="
+set "QIDONG_COMPARE_CACHE="
+goto CALC_CURRENT_STRATEGY
+
+:EDIT_EXPERT_CACHE
+echo Enter a positive multiple of 256 MiB. A restores automatic sizing. Enter keeps this plan.
+set "cache_input="
+set /p "cache_input=Expert cache limit in MiB: "
+if not defined cache_input goto SHOW_CURRENT_STRATEGY
+if /i "!cache_input!"=="A" (
+    if not defined QIDONG_EXPERT_MIB goto SHOW_CURRENT_STRATEGY
+    set "QIDONG_EXPERT_MIB="
+    goto CALC_CURRENT_STRATEGY
+)
+set "cache_non_digits=!cache_input!"
+for /l %%D in (0,1,9) do if defined cache_non_digits set "cache_non_digits=!cache_non_digits:%%D=!"
+if defined cache_non_digits goto BAD_CACHE_INPUT
+if not "!cache_input:~8,1!"=="" goto BAD_CACHE_INPUT
+if "!cache_input:~0,1!"=="0" goto BAD_CACHE_INPUT
+set /a "cache_remainder=cache_input %% 256"
+if not "!cache_remainder!"=="0" goto BAD_CACHE_INPUT
+set "QIDONG_EXPERT_MIB=!cache_input!"
+goto CALC_CURRENT_STRATEGY
+
+:BAD_CACHE_INPUT
+echo Enter a positive multiple of 256, e.g. 4096 or 5376.
+goto EDIT_EXPERT_CACHE
+
 :SELECT_TEMPLATE
 cls
 echo ============================================================
@@ -639,17 +709,10 @@ rem 6. Launch Web Hub & Engine (Port Guard + Zero Global Kill)
 rem =====================================================
 :START
 cls
-netstat -ano 2>nul | findstr /R /C:":8080 .*LISTENING" >nul
-if not errorlevel 1 (
-    echo [Error] Port 8080 is already in use by another service; aborted to avoid killing it!
-    pause
-    goto AFTER_START
-)
-netstat -ano 2>nul | findstr /R /C:":8081 .*LISTENING" >nul
-if not errorlevel 1 (
-    echo [Error] Port 8081 is already in use by another engine instance; aborted to avoid conflict!
-    pause
-    goto AFTER_START
+call :CHECK_AI_PORTS
+if errorlevel 1 (
+    "%PYTHON%" "%~dp0memory_optimizer.py" --restore
+    goto SELECT_MODEL
 )
 
 if "!NEED_REOPT!"=="1" if not "!opt_choice!"=="4" (
@@ -686,6 +749,7 @@ if "!QIDONG_GPU_HANDOFF!"=="1" (
     if errorlevel 1 (
         set "QIDONG_GPU_HANDOFF=0"
         echo [G] Cannot use this engine. Press 1 for standard mode, or go back to change settings.
+        if defined QIDONG_HOT_EXPERTS goto RESET_HOT_EXPERTS
         goto SHOW_CURRENT_STRATEGY
     )
 )
@@ -694,23 +758,15 @@ for /f "usebackq delims=" %%T in (`""%PYTHON%" "%~dp0model_manager.py" --check-t
     if "%%T"=="USE_CUSTOM" set "LLAMA_CUSTOM_TEMPLATE=1"
 )
 
-rem Spawn and track this session's server_core.py PID precisely (no global taskkill)
-set "CORE_PID="
-for /f "usebackq delims=" %%P in (`""%PYTHON%" "%~dp0memory_optimizer.py" --spawn-core" 2^>nul`) do set "CORE_PID=%%P"
-if defined CORE_PID "%PYTHON%" "%~dp0memory_optimizer.py" --register-child !CORE_PID!
-
-set "PORT_ARG=8081"
 set "CORE_READY=0"
-if defined CORE_PID (
-    "%PYTHON%" "%~dp0memory_optimizer.py" --wait-core 8
-    if not errorlevel 1 set "CORE_READY=1"
-)
-if "!CORE_READY!"=="0" (
-    echo [Info] Web hub not ready; letting llama-server bind port 8080 directly...
-    if defined CORE_PID taskkill /F /PID !CORE_PID! >nul 2>nul
-    set "CORE_PID="
+set "PORT_ARG=8081"
+"%PYTHON%" "%~dp0memory_optimizer.py" --start-core 8
+if errorlevel 1 (
+    call :CHECK_AI_PORTS
+    if errorlevel 1 goto AFTER_START
+    echo [Info] Web hub unavailable. Using port 8080 directly. See server_core.log.
     set "PORT_ARG=8080"
-)
+) else set "CORE_READY=1"
 
 "%PYTHON%" "%~dp0model_manager.py" --print-resource-banner "!MODEL!" "!NGL!" "!CTX!" "!EXTRA_FLAGS!" "!MODE!" "!ROLE_NAME!" "!N_PREDICT!" "!TOTAL_BLOCKS!" 2>nul
 
@@ -747,8 +803,6 @@ if defined MMPROJ (
 :AFTER_START
 echo.
 "%PYTHON%" "%~dp0memory_optimizer.py" --restore
-if defined CORE_PID taskkill /F /PID !CORE_PID! >nul 2>nul
-set "CORE_PID="
 set "NEED_REOPT=1"
 chcp 65001 >nul
 echo ============================================================
@@ -771,3 +825,15 @@ if "!restart_choice!"=="2" goto SELECT_TEMPLATE
 if "!restart_choice!"=="3" goto SELECT_STRATEGY
 if "!restart_choice!"=="4" goto SELECT_OPTIMIZE
 goto SELECT_MODEL
+
+:CHECK_AI_PORTS
+for %%P in (8080 8081) do (
+    netstat -ano 2>nul | findstr /R /C:":%%P .*LISTENING" >nul
+    if not errorlevel 1 (
+        echo [Info] Port %%P is busy. Close the existing service before starting another model.
+        echo You can still use C for ComfyUI.
+        pause
+        exit /b 1
+    )
+)
+exit /b 0

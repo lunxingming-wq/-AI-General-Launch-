@@ -58,8 +58,14 @@ def compare_cache(command, env=None):
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     cache_index = command.index("--moe-cache-mib") + 1
+    planned = int(command[cache_index])
+    if planned < 512:
+        return command
+    # Round 75% to the nearest 256 MiB, keeping the smaller trial distinct.
+    smaller = min(planned - 256, (planned * 3 + 512) // 1024 * 256)
+    print(f"[Cache test] Comparing {planned} and {smaller} MiB", flush=True)
     scores = {}
-    for mib in (3072, 4096):
+    for mib in (planned, smaller):
         trial = list(command)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -107,7 +113,8 @@ def compare_cache(command, env=None):
                 proc.terminate()
             proc.wait()
     if not scores:
-        raise RuntimeError("Both cache trials failed. Recalculate memory or choose a smaller cache.")
+        print(f"[Cache test] No usable timings. Starting with the planned {planned} MiB.", flush=True)
+        return command
     winner = max(scores, key=scores.get)
     selected = list(command)
     selected[cache_index] = str(winner)
@@ -143,11 +150,10 @@ def spawn_engine(command, report=None):
     from gpu_handoff import prepare, watch_idle_key
     command, env = prepare(command)
     if (report is None or not report.get("retry")) and os.environ.get("QIDONG_COMPARE_CACHE") == "1" and "--moe-cache-mib" in command:
-        if int(command[command.index("--moe-cache-mib") + 1]) >= 4096:
-            trial_env = env.copy()
-            trial_env.pop("QIDONG_EXPERT_PROFILE", None)
-            trial_env.pop("QIDONG_IDLE_EVENT", None)
-            command = compare_cache(command, trial_env)
+        trial_env = env.copy()
+        trial_env.pop("QIDONG_EXPERT_PROFILE", None)
+        trial_env.pop("QIDONG_IDLE_EVENT", None)
+        command = compare_cache(command, trial_env)
     if report is not None:
         report["command"] = command
     proc = subprocess.Popen(command, stderr=subprocess.PIPE, env=env)

@@ -47,6 +47,23 @@ class AdaptiveStrategyTests(unittest.TestCase):
         self.assertEqual(len(parts), 8)
         return parts
 
+    def test_hot_cache_opt_in_and_budget(self):
+        profile = ModelProfile((40, "moe", 128, 3, 15, 40, False), {"context_length": 32768})
+        env = {"QIDONG_HOT_EXPERTS": "", "QIDONG_EXPERT_MIB": "", "QIDONG_GPU_HANDOFF": "1"}
+        with patch.object(manager, "read_gguf_full_profile", return_value=profile), patch.dict(os.environ, env):
+            fixed = self.plan("sample.gguf", 18, 10, 1)
+            self.assertIn("-ncmoe", fixed[3])
+            os.environ["QIDONG_HOT_EXPERTS"] = "1"
+            hot = self.plan("sample.gguf", 18, 10, 1)
+            self.assertIn("--moe-cache-mib", hot[3])
+            os.environ["QIDONG_EXPERT_MIB"] = "1024"
+            self.assertIn("--moe-cache-mib 1024 ", self.plan("sample.gguf", 18, 10, 1)[3])
+            os.environ["QIDONG_EXPERT_MIB"] = "65536"
+            self.assertEqual(hot, self.plan("sample.gguf", 18, 10, 1))
+            self.assertNotIn("--moe-cache-mib", self.plan("sample.gguf", 18, 32, 1)[3])
+            os.environ["QIDONG_GPU_HANDOFF"] = "0"
+            self.assertEqual(fixed, self.plan("sample.gguf", 18, 10, 1))
+
     def test_moe_rename_pressure_and_gpu_upgrade(self):
         profile = ModelProfile((48, "qwen4exp", 512, 4, 40, 48, False), {"context_length": 8192})
         with patch.object(manager, "read_gguf_full_profile", return_value=profile):

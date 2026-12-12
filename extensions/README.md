@@ -62,6 +62,12 @@ python gpu_handoff.py --check
 
 回退时按 G 关闭联动，使用保留的普通引擎与原版 ComfyUI。测试可以在项目根目录运行 `python -m unittest discover`。
 
+### 验证本地热专家记录
+
+在推荐策略确认页开启 **G**。固定分层模型可按 **H** 切到动态专家缓存。查看最终参数中是否包含正数 `--moe-cache-mib`。完成回复后按控制台 **U**，再发一条消息。首次学习和找到已有文件都会有提示，恢复成功以引擎的 `Restored N hot experts` 为准。直接强行关闭进程可能丢失最近的统计。
+
+`%LOCALAPPDATA%\qidong\gpu-handoff\*.hot` 按模型及各分卷的实际路径、大小和修改时间区分。文件含层数、专家编号和使用分数，不含对话文本或模型权重。不要把个人记录或 `engine.json` 放入发布包。关闭引擎后可删除本机的 `.hot` 文件重新学习。目录联接与其真实路径会识别为同一位置，仍校验标准引擎的 DLL 指纹。
+
 ## English
 
 Press **C** in the main menu or running model console to start or reuse local ComfyUI. Set `COMFYUI_HOME` to a portable installation or put it under `ComfyUI_windows_portable`. The shared workspace opens on localhost port 8080. Without the web hub, C opens ComfyUI on port 8188. Standard mode works without patches and does not manage GPU ownership.
@@ -69,6 +75,12 @@ Press **C** in the main menu or running model console to start or reuse local Co
 Automatic handoff is opt-in. Use clean, separate source copies and the three PowerShell blocks above. Build the matching shared llama.cpp server from revision `1579b0254` or `7f6ead10d`, apply the worker patch to ComfyUI revision `eee59185ff4f43ae2d9ad122b245619d27d9daad`, and register the path to the standard engine built from that same revision. Stop if any command fails. Restart ComfyUI after patching and run both programs under the same Windows account. Registration records the original DLL hash to detect upgrades. Rebuild and register again after changing the engine.
 
 Enable **G** at strategy confirmation. Drawing waits for the active reply and takes priority over new inference. The model also sleeps after 15 idle minutes or on **U** in the console. The worker releases its cache about 8 seconds after the drawing queue empties. The next chat request wakes the model. Supported MoE models keep local hot-expert profiles. Disable G and use your unmodified copies to revert.
+
+### Verify local expert profiles
+
+With **G** enabled in recommended mode, **H** switches a fixed split to a dynamic cache. Look for a positive `--moe-cache-mib`. Finish a reply, press **U** in the console, then send another message. The launcher reports whether it found a file. The engine reports the actual count with `Restored N hot experts`. Forced termination may lose recent statistics.
+
+`%LOCALAPPDATA%\qidong\gpu-handoff\*.hot` files are keyed by each model shard's resolved path, size and modification time. They contain layer and expert identifiers and usage scores, without conversation text or model weights. Keep these files and `engine.json` out of distributions. Stop the engine and remove its profile to reset learning. Directory junctions resolve to the same location while the standard DLL fingerprint is still checked.
 
 ## Source notices
 

@@ -1,4 +1,5 @@
 """Regression tests for the optional handoff. No downloads, GPU, or live apps required."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -19,6 +20,13 @@ class HandoffTest(unittest.TestCase):
             self.assertNotIn("QIDONG_GPU_LEASE", env)
             self.assertNotIn("QIDONG_IDLE_EVENT", env)
 
+    def test_hot_cache_requirements(self):
+        for flags in (["-ncmoe", "5"], ["--moe-cache-mib", "0"], ["--moe-cache-mib"],
+                      ["--moe-cache-mib=512", "-md", "draft.gguf"],
+                      ["--moe-cache-mib", "512", "--model-draft=draft.gguf"]):
+            self.assertFalse(handoff._profile_enabled(flags))
+        self.assertTrue(handoff._profile_enabled(["--moe-cache-mib=512"]))
+
     def test_revision_and_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -37,10 +45,20 @@ class HandoffTest(unittest.TestCase):
                     patch.dict(os.environ, {"LOCALAPPDATA": str(root), "QIDONG_GPU_HANDOFF": "1"}), \
                     patch.object(sys, "argv", ["gpu_handoff.py", "--register", "1579b0254", "--original", str(orig)]):
                 self.assertEqual(handoff.main(), 0)
+                # A stored directory alias can resolve to the same installed engine.
+                record = json.loads(handoff.MANIFEST.read_text("utf-8"))
+                record["original"] = str(engine / ".." / orig.name)
+                handoff.MANIFEST.write_text(json.dumps(record), encoding="utf-8")
+                plain = cmd[:3] + ["-ncmoe", "8"]
+                self.assertNotIn("QIDONG_EXPERT_PROFILE", handoff.prepare(plain)[1])
                 args, env = handoff.prepare(cmd)
                 self.assertEqual(args[0], str(engine / "llama-server-idle.exe"))
                 self.assertEqual(args[-2:], ["--sleep-idle-seconds", "900"])
                 self.assertIn("QIDONG_EXPERT_PROFILE", env)
+                before = env["QIDONG_EXPERT_PROFILE"]
+                self.assertEqual(before, handoff.prepare(args)[1]["QIDONG_EXPERT_PROFILE"])
+                model.write_bytes(b"updated")
+                self.assertNotEqual(before, handoff.prepare(args)[1]["QIDONG_EXPERT_PROFILE"])
                 self.assertEqual(handoff.prepare(args)[0], args)
                 explicit = cmd + ["--sleep-idle-seconds", "90"]
                 self.assertEqual(handoff.prepare(explicit)[0][-2:], explicit[-2:])

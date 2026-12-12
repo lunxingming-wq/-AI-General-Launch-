@@ -832,7 +832,11 @@ def calc_strategy(filepath, choice, is_oversized, target_vram=None, opt_choice="
             or size_gb > gpu_total_budget - 1.2
         )
     )
-    if is_ram_fitting_moe and not full_gpu_fit and total_vram > 0.5:
+    # Keep fixed placement by default. H opts into the budgeted, adaptive cache.
+    hot_requested = (str(choice) == "1" and is_ram_fitting_moe and total_vram > 0.5
+                     and os.environ.get("QIDONG_GPU_HANDOFF") == "1"
+                     and os.environ.get("QIDONG_HOT_EXPERTS") == "1")
+    if is_ram_fitting_moe and not hot_requested and not full_gpu_fit and total_vram > 0.5:
         sampling = "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0" if arch.startswith("qwen") else (
             "--temp 1.0 --top-p 0.95" if (arch in ("deepseek2", "glm5-next", "glm4moe", "glm4moe_lite") or arch.startswith("glm")) else ""
         )
@@ -996,7 +1000,7 @@ def calc_strategy(filepath, choice, is_oversized, target_vram=None, opt_choice="
     is_generic_moe_offload = (
         expert_count > 1 and moe_exps_gb > 0.0 and size_gb > gpu_total_budget - 0.5
     )
-    if not full_gpu_fit and (is_giant_moe_ple or is_generic_moe_offload):
+    if not full_gpu_fit and (is_giant_moe_ple or is_generic_moe_offload or hot_requested):
         if arch.startswith("qwen"):
             sampling = "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0"
         elif arch in ("deepseek2", "glm5-next", "glm4moe", "glm4moe_lite") or arch.startswith("glm"):
@@ -1018,8 +1022,11 @@ def calc_strategy(filepath, choice, is_oversized, target_vram=None, opt_choice="
         def _calc_auto_cache_mib(kv_res_gb: float, margin_gb: float = 1.4) -> int:
             avail_gb = max(0.0, safe_vram_pool - base_nonexp_vram - kv_res_gb - margin_gb)
             capacity = int(min(avail_gb, moe_exps_gb) * 1024) // 256 * 256
-            if os.environ.get("QIDONG_EXPERT_MIB") == "4096":
-                return min(capacity, 4096)
+            limit = os.environ.get("QIDONG_EXPERT_MIB", "")
+            if re.fullmatch(r"[1-9][0-9]{0,7}", limit):
+                limit_mib = int(limit)
+                if limit_mib % 256 == 0:
+                    return min(capacity, limit_mib)
             return capacity
 
         if total_vram <= 0.5 or str(choice) == "5":
@@ -1046,8 +1053,10 @@ def calc_strategy(filepath, choice, is_oversized, target_vram=None, opt_choice="
             else:
                 ngl = 99
                 headroom = safe_vram_pool - base_nonexp_vram
+                # With H selected, leave room for at least one 256 MiB cache step.
+                min_cache_gib = 0.25 if hot_requested else 0.0
                 ctx = next((n for n in (32768, 16384, 8192, 4096)
-                            if n * kv_bytes(profile) / 1024**3 + 1.6 <= headroom), 2048)
+                            if n * kv_bytes(profile) / 1024**3 + 1.6 + min_cache_gib <= headroom), 2048)
                 kv_res = ctx * kv_bytes(profile) / 1024**3
                 moe_cache = _calc_auto_cache_mib(kv_res_gb=kv_res, margin_gb=1.2 if is_mla else 1.6)
                 model_vram_est = round(min(total_vram, base_nonexp_vram + moe_cache / 1024.0), 1)

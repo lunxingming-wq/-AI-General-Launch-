@@ -638,7 +638,7 @@ async def mobile_web_index():
 <html lang="en">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
     <title>Local LLM · Mobile Workstation</title>
     <style>
         :root {
@@ -712,6 +712,8 @@ async def mobile_web_index():
         .m-role-form input, .m-role-form textarea { width: 100%; background: #0f172a; color: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 10px; font-size: 14px; font-family: inherit; outline: none; }
         .m-role-form textarea { min-height: 130px; resize: vertical; }
     </style>
+<link rel="stylesheet" href="./qidong-mobile.css?v=1" />
+    <script defer src="./qidong-viewport.js?v=2" data-view="mobile"></script>
 </head>
 <body>
     <div id="drawer-overlay" class="drawer-overlay" onclick="toggleDrawer(false)"></div>
@@ -758,7 +760,7 @@ async def mobile_web_index():
     <div id="chat-messages"></div>
 
     <footer>
-        <textarea id="chat-input" placeholder="Type a message (Enter to send)..." rows="1" onkeydown="handleInputKey(event)"></textarea>
+        <textarea id="chat-input" placeholder="Type a message…" rows="1" onkeydown="handleInputKey(event)"></textarea>
         <button id="btn-send" onclick="handleSendOrStop()">➔</button>
     </footer>
 
@@ -961,18 +963,33 @@ async def mobile_web_index():
             } catch(e){}
         }
 
-        async function loadMessages(convId) {
-            const container = document.getElementById("chat-messages");
-            container.innerHTML = "";
-            try {
-                const res = await fetch("/api/conversations/" + convId);
-                const data = await res.json();
-                (data.messages || []).forEach(m => renderBubble(m.role, m.content, m.thinking));
-                container.scrollTop = container.scrollHeight;
-            } catch(e){}
+        function nearLatest(container) {
+            return container.scrollHeight - container.scrollTop - container.clientHeight <= 40;
         }
 
-        function renderBubble(role, content, thinking = "") {
+        let messageVersion = 0;
+        async function loadMessages(convId, refresh = false) {
+            const version = ++messageVersion;
+            const container = document.getElementById("chat-messages");
+            if (!refresh) container.replaceChildren();
+            try {
+                const res = await fetch("/api/conversations/" + convId);
+                if (!res.ok) return;
+                const data = await res.json();
+                if (version !== messageVersion || convId !== currentConvId) return;
+                const follow = !refresh || nearLatest(container);
+                const position = container.scrollTop;
+                const expanded = Array.from(container.querySelectorAll("details"), el => el.open);
+                container.replaceChildren();
+                (data.messages || []).forEach(m => renderBubble(m.role, m.content, m.thinking, false));
+                container.querySelectorAll("details").forEach((el, i) => { el.open = !!expanded[i]; });
+                container.scrollTop = follow ? container.scrollHeight : position;
+            } catch (error) {
+                console.warn("Message refresh failed", error);
+            }
+        }
+
+        function renderBubble(role, content, thinking = "", follow = true) {
             const container = document.getElementById("chat-messages");
             const isUser = role === "user";
             const row = document.createElement("div");
@@ -989,7 +1006,11 @@ async def mobile_web_index():
             if (thinking && !isUser) {
                 const thinkCard = document.createElement("details");
                 thinkCard.className = "thinking-card";
-                thinkCard.innerHTML = "<summary>💭 Thinking Process</summary><pre>" + thinking + "</pre>";
+                const summary = document.createElement("summary");
+                summary.textContent = "💭 Thinking Process";
+                const reasoning = document.createElement("pre");
+                reasoning.textContent = thinking;
+                thinkCard.append(summary, reasoning);
                 bubble.appendChild(thinkCard);
             }
 
@@ -999,7 +1020,7 @@ async def mobile_web_index():
 
             row.appendChild(bubble);
             container.appendChild(row);
-            container.scrollTop = container.scrollHeight;
+            if (follow) container.scrollTop = container.scrollHeight;
             return textDiv;
         }
 
@@ -1034,6 +1055,8 @@ async def mobile_web_index():
             if (!text || !currentConvId) return;
 
             input.value = "";
+            ++messageVersion;
+            const sentTo = currentConvId;
             renderBubble("user", text);
 
             isGenerating = true;
@@ -1067,8 +1090,10 @@ async def mobile_web_index():
                                 const delta = parsed.choices?.[0]?.delta?.content || "";
                                 if (delta) {
                                     fullText += delta;
+                                    const container = document.getElementById("chat-messages");
+                                    const follow = liveDiv.isConnected && nearLatest(container);
                                     liveDiv.innerText = fullText;
-                                    document.getElementById("chat-messages").scrollTop = document.getElementById("chat-messages").scrollHeight;
+                                    if (follow) container.scrollTop = container.scrollHeight;
                                 }
                             } catch(e){}
                         }
@@ -1080,7 +1105,7 @@ async def mobile_web_index():
                 isGenerating = false;
                 btn.innerText = "➔";
                 btn.classList.remove("stop-btn");
-                loadMessages(currentConvId);
+                if (sentTo === currentConvId) loadMessages(sentTo, true);
             }
         }
 
@@ -1142,8 +1167,15 @@ async def catch_all_proxy(request: Request, full_path: str):
     3. Stream SSE/chunked responses transparently back to the client.
     """
     if request.method == "GET":
-        local_file = os.path.join(WEB_DIR, full_path)
-        if os.path.exists(local_file) and os.path.isfile(local_file):
+        # Only serve regular files inside the configured web directory.
+        try:
+            local_file = os.path.realpath(os.path.join(WEB_DIR, full_path))
+            web_root = os.path.realpath(WEB_DIR)
+            if ":" in full_path or os.path.commonpath([web_root, local_file]) != web_root:
+                return Response(status_code=404)
+        except (OSError, ValueError):
+            return Response(status_code=404)
+        if os.path.isfile(local_file):
             return FileResponse(local_file)
 
     target_url = f"{LLAMA_BACKEND_URL}/{full_path}"

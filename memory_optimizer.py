@@ -295,40 +295,30 @@ def has_other_paused_session(exclude_pid: int) -> bool:
     return False
 
 
-def register_child_pid(child_pid: int, parent_pid: Optional[int] = None) -> None:
-    if child_pid <= 0:
-        return
+def register_child_pid(child_pid: int, parent_pid: Optional[int] = None) -> bool:
+    stamp = _child_process(child_pid)
+    if not stamp:
+        return False
     ppid = parent_pid if parent_pid is not None else os.getppid()
     state_file = get_state_file(ppid)
     had_state = os.path.exists(state_file)
-    state = {
-        "pid": ppid,
-        "wp_paused": False,
-        "wp_path": None,
-        "killed_apps": [],
-        "child_pids": [],
-        "mode": "none",
-        "time": time.time(),
-    }
+    state = {"pid": ppid, "wp_paused": False, "wp_path": None, "killed_apps": [], "child_pids": [], "mode": "none", "time": time.time()}
     if had_state:
         try:
             with open(state_file, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 state.update(loaded)
-        except Exception:
-            pass
-    c_pids = [int(x) for x in (state.get("child_pids") or []) if isinstance(x, int) or str(x).isdigit()]
-    if int(child_pid) not in c_pids:
-        c_pids.append(int(child_pid))
-    state["child_pids"] = c_pids
-    try:
-        with open(state_file, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False)
-    except Exception:
-        pass
+        except (ValueError, OSError):
+            return False
+    children = _recorded_children(state)
+    children[child_pid] = stamp
+    state["child_pids"] = list(children)
+    state["child_stamps"] = {str(pid): value for pid, value in children.items()}
+    _save_state(state_file, state)
     if not had_state:
         start_guardian(ppid, "none")
+    return True
 
 
 def is_process_running(process_name: str) -> bool:
@@ -851,42 +841,89 @@ def restore_killed_apps(killed_apps: List[Dict], exclude_pid: int) -> Tuple[List
     return restored, failed
 
 
-def _cleanup_registered_children(child_pids: List[int]) -> None:
-    for p in child_pids or []:
-        try:
-            pid_int = int(p)
-        except Exception:
-            continue
-        if pid_int > 0 and is_pid_alive(pid_int):
+def _child_process(pid, expected=None, legacy=False):
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return None
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.restype = wintypes.HANDLE
+    query = PROCESS_QUERY_LIMITED_INFORMATION
+    stopping = expected is not None or legacy
+    handle = api.OpenProcess(query | (0x100001 if stopping else 0), False, pid)
+    if not handle:
+        return None
+    handle = wintypes.HANDLE(handle)
+    try:
+        times = (wintypes.FILETIME * 4)()
+        if not api.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        stamp = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        if not stopping:
+            return stamp
+        if legacy:
+            # A window opened before the upgrade has no timestamp. Only accept
+            # the exact local server command from that version of the launcher.
             try:
-                subprocess.run(
-                    ["taskkill", "/F", "/PID", str(pid_int)],
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                )
-            except Exception:
-                pass
+                import psutil
+                args = psutil.Process(pid).cmdline()
+            except ImportError:
+                return None
+            except (psutil.Error, OSError):
+                return None
+            if list(map(os.path.normcase, args)) != list(map(os.path.normcase, [
+                    sys.executable, os.path.join(TARGET_DIR, "server_core.py")])):
+                return None
+        elif not expected or stamp != expected:
+            return None
+        if api.TerminateProcess(handle, 1):
+            api.WaitForSingleObject(handle, 2000)
+            return stamp
+        return None
+    finally:
+        api.CloseHandle(handle)
+
+
+def _cleanup_registered_children(children):
+    for pid, stamp in children.items():
+        _child_process(pid, expected=stamp, legacy=stamp is None)
+
+
+def _recorded_children(state):
+    stamps = state.get("child_stamps") or {}
+    return {int(pid): stamps.get(str(pid)) for pid in state.get("child_pids", [])
+            if str(pid).isdigit()}
+
+
+def _save_state(path, state):
+    # Guardians can read this file while the launcher is still updating it.
+    import tempfile
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=TARGET_DIR,
+                                         delete=False, suffix=".tmp") as out:
+            tmp = out.name
+            json.dump(state, out, ensure_ascii=False)
+        os.replace(tmp, path)
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def run_guardian(parent_pid: int, wp_path: str):
-    """
-    Detached background guardian process scoped strictly to parent_pid:
-    Monitors this launcher window and its child llama-server.exe / server_core.py PIDs.
-    On [X] close, Ctrl+C, or crash, cleans up ONLY this session's child processes and
-    restores dynamic wallpaper & closed apps.
-    """
+    """Restore this session after the parent exits, checking each child creation time."""
     state_file = get_state_file(parent_pid)
-    tracked_pids = set()
+    tracked_pids = {}
 
     while True:
         time.sleep(1.0)
+
         if not os.path.exists(state_file):
             break
 
         for cpid in find_child_pids(parent_pid, "llama-server.exe", "llama-server-idle.exe"):
-            tracked_pids.add(cpid)
+            if cpid not in tracked_pids:
+                stamp = _child_process(cpid)
+                if stamp:
+                    tracked_pids[cpid] = stamp
 
         if not is_pid_alive(parent_pid):
             st = {}
@@ -896,19 +933,15 @@ def run_guardian(parent_pid: int, wp_path: str):
             except Exception:
                 pass
 
-            for reg_pid in st.get("child_pids") or []:
-                try:
-                    tracked_pids.add(int(reg_pid))
-                except Exception:
-                    pass
+            tracked_pids.update(_recorded_children(st))
 
             for _ in range(3):
-                tracked_pids = {p for p in tracked_pids if is_pid_alive(p)}
+                tracked_pids = {p: t for p, t in tracked_pids.items() if is_pid_alive(p)}
                 if not tracked_pids:
                     break
                 time.sleep(1.0)
 
-            _cleanup_registered_children(list(tracked_pids))
+            _cleanup_registered_children(tracked_pids)
 
             wp_paused = bool(st.get("wp_paused"))
             killed_apps = st.get("killed_apps") or []
@@ -942,11 +975,11 @@ def run_optimization(mode, game_pid=None):
     _bat_write("\n[Running VRAM & RAM deep optimization, please wait...]\n")
 
     def _write_state():
-        existing_children = []
+        previous = {}
         if os.path.exists(state_file):
             try:
                 with open(state_file, "r", encoding="utf-8") as rf:
-                    existing_children = json.load(rf).get("child_pids") or []
+                    previous = json.load(rf)
             except Exception:
                 pass
         state = {
@@ -954,15 +987,15 @@ def run_optimization(mode, game_pid=None):
             "wp_paused": wp_paused,
             "wp_path": wp_path,
             "killed_apps": killed_apps,
-            "child_pids": existing_children,
+            "child_pids": previous.get("child_pids", []),
+            "child_stamps": previous.get("child_stamps", {}),
             "mode": mode,
             "time": time.time(),
         }
         try:
-            with open(state_file, "w", encoding="utf-8") as wf:
-                json.dump(state, wf, ensure_ascii=False)
-        except Exception:
-            pass
+            _save_state(state_file, state)
+        except OSError as error:
+            _bat_write(f"[Warning] Could not save session state. {error}\n")
 
     if mode in ("1", "2"):
         wp_path = pause_wallpaper_engine()
@@ -1044,7 +1077,7 @@ def restore() -> bool:
     wp_paused = False
     wp_path = None
     killed_apps: List[Dict] = []
-    child_pids: List[int] = []
+    child_pids = {}
     if os.path.exists(state_file):
         try:
             with open(state_file, "r", encoding="utf-8") as f:
@@ -1052,7 +1085,7 @@ def restore() -> bool:
             wp_paused = bool(state.get("wp_paused"))
             wp_path = state.get("wp_path")
             killed_apps = state.get("killed_apps") or []
-            child_pids = state.get("child_pids") or []
+            child_pids = _recorded_children(state)
         except Exception:
             pass
         try:
@@ -1088,44 +1121,56 @@ def restore() -> bool:
     return ok
 
 
-def spawn_server_core() -> int:
-    """Silently start server_core.py (logging to server_core.log) and return its exact PID."""
+def _spawn_server_core():
     core_script = os.path.join(TARGET_DIR, "server_core.py")
-    if not os.path.exists(core_script):
-        return 0
-    log_path = os.path.join(TARGET_DIR, "server_core.log")
-    CREATE_NO_WINDOW = 0x08000000
-    try:
-        log_fp = open(log_path, "wb")
-        try:
-            proc = subprocess.Popen(
-                [sys.executable, core_script],
-                cwd=TARGET_DIR,
-                stdout=log_fp,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            return int(proc.pid)
-        finally:
-            log_fp.close()
-    except Exception:
-        return 0
+    if not os.path.isfile(core_script):
+        raise FileNotFoundError(core_script)
+    with open(os.path.join(TARGET_DIR, "server_core.log"), "wb") as log:
+        return subprocess.Popen([sys.executable, core_script], cwd=TARGET_DIR,
+                                stdout=log, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def wait_server_core(timeout_sec: float = 8.0, url: str = "http://127.0.0.1:8080/api/health") -> bool:
-    """Poll until the Web Hub /api/health endpoint is ready."""
-    import urllib.request
-    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+def wait_server_core(timeout_sec=8.0, child=None):
+    import http.client
+    deadline = time.monotonic() + max(0.5, timeout_sec)
     while time.monotonic() < deadline:
+        if child is not None and child.poll() is not None:
+            return False
+        conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=0.8)
         try:
-            with urllib.request.urlopen(url, timeout=1.0) as resp:
-                if getattr(resp, "status", 200) == 200:
-                    return True
-        except Exception:
+            conn.request("GET", "/api/health")
+            resp = conn.getresponse()
+            if resp.status == 200:
+                data = json.loads(resp.read(4096))
+                if (isinstance(data, dict) and data.get("service") == "Local AI Server Core"
+                        and data.get("status") == "ok" and data.get("port") == 8080):
+                    return child is None or child.poll() is None
+        except (OSError, ValueError, http.client.HTTPException):
             pass
+        finally:
+            conn.close()
         time.sleep(0.25)
     return False
+
+
+def start_server_core(timeout_sec):
+    # One helper owns startup, registration, and timeout cleanup.
+    child = None
+    ready = False
+    try:
+        child = _spawn_server_core()
+        if not register_child_pid(child.pid):
+            return False
+        ready = wait_server_core(timeout_sec, child)
+        return ready
+    except OSError as error:
+        print(f"[Web] {error}", file=sys.stderr)
+        return False
+    finally:
+        if child is not None and not ready and child.poll() is None:
+            child.terminate()
+            child.wait(timeout=3)
 
 
 def main():
@@ -1138,8 +1183,11 @@ def main():
         elif cmd == "--optimize" and len(sys.argv) > 2:
             game = choose_game_exception() if "--ask-game-exception" in sys.argv[3:] else None
             run_optimization(sys.argv[2], game_pid=game)
+        elif cmd == "--start-core":
+            timeout = float(sys.argv[2]) if len(sys.argv) > 2 else 8.0
+            sys.exit(0 if start_server_core(timeout) else 1)
         elif cmd == "--spawn-core":
-            pid = spawn_server_core()
+            pid = _spawn_server_core().pid
             if pid > 0:
                 print(pid)
             else:
