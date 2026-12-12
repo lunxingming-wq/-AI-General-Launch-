@@ -48,7 +48,7 @@ def fit_context(profile, requested, slots, budget_gib, q4):
     return slots * (per_slot // 256 * 256)
 
 
-def compare_cache(command):
+def compare_cache(command, env=None):
     """Measure two feasible cache sizes on loopback with identical inference settings."""
     import json
     import socket
@@ -74,7 +74,7 @@ def compare_cache(command):
         body = json.dumps({"prompt": "List the integers from one to one hundred in order.",
                            "temperature": 0, "seed": 123, "n_predict": 24, "ignore_eos": True,
                            "cache_prompt": False, "stream": False}).encode()
-        proc = subprocess.Popen(trial, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(trial, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         try:
             deadline = time.monotonic() + 180
             while proc.poll() is None:
@@ -140,12 +140,18 @@ def spawn_engine(command, report=None):
     """Tee native diagnostics and report the allocation from this child only."""
     if "--log-file" not in command or "-np" not in command:
         return subprocess.Popen(command)
+    from gpu_handoff import prepare, watch_idle_key
+    command, env = prepare(command)
     if (report is None or not report.get("retry")) and os.environ.get("QIDONG_COMPARE_CACHE") == "1" and "--moe-cache-mib" in command:
         if int(command[command.index("--moe-cache-mib") + 1]) >= 4096:
-            command = compare_cache(command)
+            trial_env = env.copy()
+            trial_env.pop("QIDONG_EXPERT_PROFILE", None)
+            trial_env.pop("QIDONG_IDLE_EVENT", None)
+            command = compare_cache(command, trial_env)
     if report is not None:
         report["command"] = command
-    proc = subprocess.Popen(command, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(command, stderr=subprocess.PIPE, env=env)
+    watch_idle_key(proc, env.get("QIDONG_IDLE_EVENT"))
     slots = int(command[command.index("-np") + 1])
     expected = int(command[command.index("-c") + 1]) // slots
 

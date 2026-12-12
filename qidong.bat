@@ -6,6 +6,7 @@ title Local LLM Smart Launcher (Adaptive Hardware & Hybrid CPU Edition)
 color 0B
 
 cd /d "%~dp0"
+if not defined QIDONG_ECORE_CHILD set "QIDONG_DRAW_PATH=%PATH%"
 set "BASE_DIR=%~dp0"
 
 rem =====================================================
@@ -64,13 +65,18 @@ set "CPU_P_MASK=0"
 set "CPU_E_MASK=0"
 set "CPU_DESC=Auto CPU threads"
 set "CPU_FLAGS="
-for /f "usebackq tokens=1,2,3,4,5,6 delims=|" %%A in (`""%PYTHON%" "%~dp0ai_cpu_policy.py" --detect-bat" 2^>nul`) do (
+if /I "%~1"=="/comfy" (
+    "%PYTHON%" "%~dp0comfy_launcher.py"
+    exit /b !errorlevel!
+)
+for /f "usebackq tokens=1,2,3,4,5,6,7 delims=|" %%A in (`""%PYTHON%" "%~dp0ai_cpu_policy.py" --detect-bat --include-affinity" 2^>nul`) do (
     set "CPU_IS_HYBRID=%%A"
     set "CPU_P_THREADS=%%B"
     set "CPU_P_MASK=%%C"
     set "CPU_E_MASK=%%D"
     set "CPU_DESC=%%E"
     set "CPU_FLAGS=%%F"
+    if not defined QIDONG_ECORE_CHILD set "QIDONG_DRAW_AFFINITY=%%G"
 )
 
 if "!CPU_IS_HYBRID!"=="1" if not "!CPU_E_MASK!"=="0" if not defined QIDONG_ECORE_CHILD (
@@ -134,17 +140,20 @@ for /L %%I in (1,1,!m_count!) do (
 echo ------------------------------------------------------------
 echo  [F] Install / Update llama-server ^& CUDA runtime ^(auto-detect HW^)
 echo  [D] Download GGUF models ^(Hugging Face / China hf-mirror / URL^)
+echo  [C] Start / open local ComfyUI
 echo  [R] Remote Access ^& Security ^(Tailscale / EasyTier / Tunnel + Token^)
 echo  [I] Install Web Hub Python dependencies ^(requirements.txt^)
 echo  [0] Exit
 echo ============================================================
 echo.
+:MODEL_INPUT
 set "m_choice="
 set /p m_choice=Select a model or action ^(Enter for [1]^): 
 if defined m_choice set "m_choice=!m_choice: =!"
 if "!m_choice!"=="" set "m_choice=1"
 if /I "!m_choice!"=="F" goto MENU_FETCH_ENGINE
 if /I "!m_choice!"=="D" goto MENU_DOWNLOAD
+if /I "!m_choice!"=="C" goto MENU_COMFY
 if /I "!m_choice!"=="R" goto MENU_REMOTE
 if /I "!m_choice!"=="I" goto INSTALL_DEPS
 if "!m_choice!"=="0" (
@@ -188,16 +197,19 @@ echo   to "model_dirs.txt", or download a starter model below:
 echo.
 echo  [D] Download GGUF models ^(Hugging Face / China hf-mirror / URL^)
 echo  [F] Install / Update llama-server ^& CUDA runtime ^(auto-detect HW^)
+echo  [C] Start / open local ComfyUI
 echo  [R] Remote Access ^& Security ^(optional regional VPN/Tunnel + Token^)
 echo  [I] Install Web Hub Python dependencies ^(requirements.txt^)
 echo  [0] Exit
 echo ============================================================
 echo.
+:EMPTY_INPUT
 set "empty_choice="
 set /p empty_choice=Select option ^(default 0^): 
 if defined empty_choice set "empty_choice=!empty_choice: =!"
 if /I "!empty_choice!"=="D" goto MENU_DOWNLOAD
 if /I "!empty_choice!"=="F" goto MENU_FETCH_ENGINE
+if /I "!empty_choice!"=="C" goto MENU_COMFY
 if /I "!empty_choice!"=="R" goto MENU_REMOTE
 if /I "!empty_choice!"=="I" goto INSTALL_DEPS
 exit /b 0
@@ -215,6 +227,12 @@ cls
 echo.
 pause
 goto SELECT_MODEL
+
+:MENU_COMFY
+"%PYTHON%" "%~dp0comfy_launcher.py"
+echo.
+if !m_count!==0 goto EMPTY_INPUT
+goto MODEL_INPUT
 
 :MENU_REMOTE
 cls
@@ -387,6 +405,7 @@ if defined input_vram set "TARGET_VRAM=!input_vram!"
 goto APPLY_STRATEGY
 
 :APPLY_STRATEGY
+if not defined QIDONG_GPU_HANDOFF set "QIDONG_GPU_HANDOFF=0"
 set "QIDONG_EXPERT_MIB="
 set "QIDONG_COMPARE_CACHE="
 :SELECT_PARALLEL
@@ -434,6 +453,7 @@ if not defined TOTAL_BLOCKS set "TOTAL_BLOCKS=48"
 
 echo.
 echo ------------------------------------------------------------
+:SHOW_CURRENT_STRATEGY
 echo [Auto Strategy Calculation Complete]
 echo  * Run Mode   : !MODE!
 echo  * VRAM Target: !APPLIED_VRAM! GB  ^|  GPU Layers: !NGL! / !TOTAL_BLOCKS!
@@ -442,6 +462,11 @@ echo  * Extra Flags: !EXTRA_FLAGS!
 echo ------------------------------------------------------------
 set "CACHE_OPTION="
 if "!s_choice!"=="1" if not "!EXTRA_FLAGS:--moe-cache-mib=!"=="!EXTRA_FLAGS!" set "CACHE_OPTION=1"
+if "!QIDONG_GPU_HANDOFF!"=="1" (
+    echo [G] GPU handoff ON. Unload after a reply for drawing or after 15 idle minutes.
+) else (
+    echo [G] GPU handoff OFF. Requires the optional engine and ComfyUI integration.
+)
 echo [R] Recheck available memory and recalculate. [P] Change slot count.
 if defined CACHE_OPTION echo [B] Benchmark 3 vs 4 GiB on launch when both fit.
 if defined QIDONG_COMPARE_CACHE echo Benchmark requested. Requires 4096 MiB in the calculated flags.
@@ -452,6 +477,15 @@ echo ============================================================
 set "strat_confirm="
 set /p strat_confirm=Confirm ^(default 1^): 
 if defined strat_confirm set "strat_confirm=!strat_confirm: =!"
+if /i "!strat_confirm!"=="G" (
+    if "!QIDONG_GPU_HANDOFF!"=="1" (
+        set "QIDONG_GPU_HANDOFF=0"
+    ) else (
+        "%PYTHON%" "%~dp0gpu_handoff.py" --check
+        if not errorlevel 1 set "QIDONG_GPU_HANDOFF=1"
+    )
+    goto SHOW_CURRENT_STRATEGY
+)
 if /i "!strat_confirm!"=="B" if defined CACHE_OPTION (
     set "QIDONG_EXPERT_MIB=4096"
     set "QIDONG_COMPARE_CACHE=1"
@@ -647,6 +681,14 @@ if not defined LLAMA_BIN (
     goto SELECT_MODEL
 )
 
+if "!QIDONG_GPU_HANDOFF!"=="1" (
+    "%PYTHON%" "%~dp0gpu_handoff.py" --check --original "!LLAMA_BIN!"
+    if errorlevel 1 (
+        set "QIDONG_GPU_HANDOFF=0"
+        echo [G] Cannot use this engine. Press 1 for standard mode, or go back to change settings.
+        goto SHOW_CURRENT_STRATEGY
+    )
+)
 set "LLAMA_CUSTOM_TEMPLATE=0"
 for /f "usebackq delims=" %%T in (`""%PYTHON%" "%~dp0model_manager.py" --check-template-compat "!MODEL!"" 2^>nul`) do (
     if "%%T"=="USE_CUSTOM" set "LLAMA_CUSTOM_TEMPLATE=1"
@@ -672,6 +714,8 @@ if "!CORE_READY!"=="0" (
 
 "%PYTHON%" "%~dp0model_manager.py" --print-resource-banner "!MODEL!" "!NGL!" "!CTX!" "!EXTRA_FLAGS!" "!MODE!" "!ROLE_NAME!" "!N_PREDICT!" "!TOTAL_BLOCKS!" 2>nul
 
+echo [C] Open local ComfyUI from this console.
+if "!QIDONG_GPU_HANDOFF!"=="1" echo [U] Unload the idle model. The next chat request wakes it up.
 echo [Loading model weights and starting inference engine ^(!CPU_DESC!^), please wait...]
 echo.
 

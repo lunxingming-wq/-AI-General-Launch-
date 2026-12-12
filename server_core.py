@@ -30,6 +30,7 @@ if TARGET_DIR not in sys.path:
 WEB_DIR = os.path.join(TARGET_DIR, "web")
 
 import db_manager
+from gpu_handoff import idle_event_name, request_idle, wait_for_drawing
 import role_manager
 import network_helper
 from thinking_parser import separate_thinking_and_content
@@ -199,6 +200,7 @@ async def run_server_side_chat(conv_id: str, assistant_msg_id: str, messages_pay
         llama_req_body["max_tokens"] = int(sampling_params["max_tokens"])
 
     try:
+        await wait_for_drawing()
         timeout = aiohttp.ClientTimeout(total=1800, sock_read=300)
         async with aiohttp.ClientSession(timeout=timeout) as client:
             async with client.post(f"{LLAMA_BACKEND_URL}/v1/chat/completions", json=llama_req_body) as resp:
@@ -607,6 +609,19 @@ async def view_shared_conversation(token: str):
 # =====================================================
 # 5. Web UI & Responsive Mobile Client
 # =====================================================
+
+@app.post("/api/model/sleep")
+async def sleep_local_model(request: Request):
+    host = request.headers.get("host", "").lower()
+    local_hosts = {f"localhost:{SERVER_PORT}", f"127.0.0.1:{SERVER_PORT}"}
+    if (not request.client or request.client.host not in ("127.0.0.1", "::1")
+            or host not in local_hosts or request.headers.get("origin") != f"http://{host}"
+            or any(h in request.headers for h in ("forwarded", "x-forwarded-for", "cf-connecting-ip"))):
+        raise HTTPException(status_code=403, detail="请在本机工作页操作。")
+    if not request_idle(idle_event_name(8081)):
+        raise HTTPException(status_code=409, detail="当前没有可控制的语言模型。请用新版 qidong 启动并开启 G 绘图联动。")
+    return {"message": "已请求卸载。当前回复完成后释放资源，下次发消息会自动唤醒。"}
+
 
 @app.get("/")
 async def serve_root_index(request: Request):
@@ -1172,6 +1187,11 @@ async def catch_all_proxy(request: Request, full_path: str):
             pass
     client = None
     try:
+        if request.method == "POST" and full_path.rstrip("/").rsplit("/", 1)[-1] in {
+            "completion", "completions", "responses", "embeddings", "embedding", "rerank", "reranking", "messages"
+        }:
+            if not await wait_for_drawing(request.is_disconnected):
+                return Response(status_code=499)
         timeout = aiohttp.ClientTimeout(total=1800, sock_read=300)
         client = aiohttp.ClientSession(timeout=timeout)
         resp = await client.request(

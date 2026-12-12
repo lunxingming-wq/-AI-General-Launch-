@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="application-name" content="qidong-workspace">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="referrer" content="no-referrer">
+<title>聊天与绘图 · qidong</title>
+<style>
+:root { color-scheme:dark; font:15px "Segoe UI","Microsoft YaHei",sans-serif; background:#16191d; color:#e8eaed }
+* { box-sizing:border-box }
+body { margin:0; height:100vh; height:100dvh; display:flex; flex-direction:column }
+nav { display:flex; align-items:center; gap:.45rem; padding:.45rem .8rem; background:#20242a; border-bottom:1px solid #353b44 }
+button,a { font:inherit }
+nav a,button { color:#cbd1d9; padding:.4rem .85rem; border-radius:.4rem; text-decoration:none }
+nav a[aria-current="page"],button { background:#364348; color:#e0f9f7 }
+nav a:focus-visible,button:focus-visible { outline:2px solid #92dcd7 }
+#unload { margin-left:auto }
+#unload-status:not(:empty) { padding:.35rem .9rem; font-size:.85rem; color:#cbd1d9 }
+main { flex:1; min-height:0; position:relative }
+iframe { border:0; width:100%; height:100%; display:block }
+[hidden] { display:none !important }
+#notice { max-width:34rem; margin:8vh auto; padding:1rem; line-height:1.65 }
+button { cursor:pointer; border:1px solid #566367 }
+</style>
+</head>
+<body>
+<nav aria-label="工作区"><a id="chat-link" href="#chat">聊天</a><a id="draw-link" href="#draw">绘图 · ComfyUI</a><button id="unload" type="button" hidden>卸载语言模型</button></nav>
+<div id="unload-status" role="status" aria-live="polite"></div>
+<main>
+  <iframe id="chat" title="qidong 聊天" allow="clipboard-write" hidden></iframe>
+  <iframe id="draw" title="ComfyUI 绘图" allow="clipboard-write; fullscreen" hidden></iframe>
+  <section id="notice" role="status" hidden><p></p><button type="button" hidden>重新连接</button></section>
+</main>
+<script>
+const chat = document.querySelector("#chat");
+const draw = document.querySelector("#draw");
+const notice = document.querySelector("#notice");
+const retry = notice.querySelector("button");
+const local = ["127.0.0.1", "localhost"].includes(location.hostname);
+const unload = document.querySelector("#unload");
+const unloadStatus = document.querySelector("#unload-status");
+unload.hidden = !local;
+unload.addEventListener("click", async () => {
+  unload.disabled = true;
+  try {
+    const response = await fetch("/api/model/sleep", {method:"POST", credentials:"same-origin"});
+    const result = await response.json();
+    unloadStatus.textContent = response.ok && result.message ? result.message
+      : typeof result.detail === "string" ? result.detail : "当前网页服务需重启后才能卸载模型。";
+  } catch {
+    unloadStatus.textContent = "暂时联系不上 qidong，请检查启动窗口。";
+  } finally {
+    unload.disabled = false;
+  }
+});
+const drawURL = "http://" + location.hostname + ":8188/";
+let selection = 0;
+function message(text, canRetry = false) {
+  notice.querySelector("p").textContent = text;
+  retry.hidden = !canRetry;
+  notice.hidden = false;
+}
+async function select() {
+  const current = ++selection;
+  const drawing = location.hash === "#draw";
+  for (const name of ["chat", "draw"]) {
+    const link = document.getElementById(name + "-link");
+    if (name === (drawing ? "draw" : "chat")) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  chat.hidden = drawing;
+  draw.hidden = true;
+  notice.hidden = true;
+  if (!drawing) {
+    if (!chat.hasAttribute("src")) chat.src = "/";
+    return;
+  }
+  if (!local) {
+    message("绘图使用主机上的 ComfyUI。请在主机浏览器打开 http://127.0.0.1:8080/workspace.html#draw。");
+    return;
+  }
+  if (!draw.hasAttribute("src")) {
+    message("正在连接本机 ComfyUI……");
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    try {
+      await fetch(drawURL, { mode:"no-cors", credentials:"omit", cache:"no-store", signal:controller.signal });
+    } catch {
+      if (current === selection) message("还没连上 ComfyUI。请在 qidong 主菜单选 C，等绘图服务就绪后再连接。", true);
+      return;
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (current !== selection) return;
+    draw.src = drawURL;
+  }
+  notice.hidden = true;
+  draw.hidden = false;
+}
+retry.addEventListener("click", select);
+window.addEventListener("hashchange", select);
+select();
+</script>
+</body>
+</html>

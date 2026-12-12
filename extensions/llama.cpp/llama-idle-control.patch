@@ -1,0 +1,91 @@
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -6,6 +6,48 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <thread>
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <cstdlib>
++#include <filesystem>
++
++// The drawing lock is held from queue pickup through cache release, including
++// time spent waiting for this engine. A leftover unlocked file is harmless.
++class qidong_idle_control {
++    HANDLE manual = nullptr;
++    std::filesystem::path drawing;
++public:
++    qidong_idle_control() {
++        const wchar_t * lease = _wgetenv(L"QIDONG_GPU_LEASE");
++        const wchar_t * name = _wgetenv(L"QIDONG_IDLE_EVENT");
++        if (lease && *lease && name && *name) {
++            drawing = std::filesystem::path(lease).replace_extension(L".drawing");
++            manual = CreateEventW(nullptr, FALSE, FALSE, name);
++        }
++    }
++    ~qidong_idle_control() { if (manual) CloseHandle(manual); }
++
++    bool requested() const {
++        if (manual && WaitForSingleObject(manual, 0) == WAIT_OBJECT_0) return true;
++        if (drawing.empty()) return false;
++        HANDLE f = CreateFileW(drawing.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++        if (f == INVALID_HANDLE_VALUE) return false;
++        OVERLAPPED at = {};
++        BOOL acquired = LockFileEx(f, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at);
++        DWORD error = acquired ? ERROR_SUCCESS : GetLastError();
++        if (acquired) UnlockFileEx(f, 0, 1, 0, &at);
++        CloseHandle(f);
++        return error == ERROR_LOCK_VIOLATION;
++    }
++    void discard_sleeping_request() const { if (manual) ResetEvent(manual); }
++};
++#endif
+ 
+ #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+ #define QUE_WRN(fmt, ...) LOG_WRN("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+@@ -291,12 +333,18 @@
+     worker.yielding = false;
+     worker.thread = std::thread([this]() { worker_loop(); });
+ 
++#ifdef _WIN32
++    qidong_idle_control qidong_idle;
++#endif
+     constexpr auto max_wait_time = std::chrono::seconds(1);
+     auto should_sleep = [&]() -> bool {
+         // caller must hold mutex_tasks
+         if (idle_sleep_ms < 0 || n_inflight > 0) {
+             return false;
+         }
++#ifdef _WIN32
++        if (queue_tasks_deferred.empty() && qidong_idle.requested()) return true;
++#endif
+         int64_t now = ggml_time_ms();
+         return (now - time_last_task) >= idle_sleep_ms;
+     };
+@@ -344,6 +392,10 @@
+                 if (!running) { // may changed during sleep
+                     break; // terminate
+                 }
++#ifdef _WIN32
++                // Pressing unload while asleep must not retire the next request.
++                qidong_idle.discard_sleeping_request();
++#endif
+                 QUE_INF("%s", "exiting sleeping state\n");
+                 req_stop_sleeping = false;
+                 // Call order cb{N} -> cb1 -> cb0
+--- a/tools/server/CMakeLists.txt
++++ b/tools/server/CMakeLists.txt
+@@ -76,3 +76,7 @@
+ 
+ target_link_libraries(${TARGET} PRIVATE llama-server-impl)
+ target_compile_features(${TARGET} PRIVATE cxx_std_17)
++
++# Install alongside a running qidong session.
++set_target_properties(llama-server-impl PROPERTIES OUTPUT_NAME "llama-server-idle-impl")
++set_target_properties(llama-server PROPERTIES OUTPUT_NAME "llama-server-idle")

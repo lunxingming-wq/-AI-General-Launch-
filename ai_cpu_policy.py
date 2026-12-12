@@ -327,7 +327,7 @@ class ForegroundPolicy:
                 if not path or not birth or birth < parent_birth or owner(h) != self.user_sid:
                     continue
                 explorer = path == self.system_dir / "explorer.exe"
-                if path.name.lower() == "llama-server.exe" or (path.is_relative_to(self.system_dir) and not explorer):
+                if path.name.lower() in ("llama-server.exe", "llama-server-idle.exe") or (path.is_relative_to(self.system_dir) and not explorer):
                     continue
                 result[candidate] = (mask(h) or 0) & E_CORES
                 # Explorer launches independent applications, not renderer helpers.
@@ -523,7 +523,10 @@ if __name__ == "__main__":
         t = _TOPO
         p_hex = f"0x{t['p_mask']:04X}" if t["p_mask"] else "0"
         e_hex = f"{t['e_mask']:X}" if t["e_mask"] else "0"
-        print(f"{1 if t['is_hybrid'] else 0}|{t['p_threads']}|{p_hex}|{e_hex}|{t['desc']}|{t['llama_cpu_flags']}")
+        output = f"{1 if t['is_hybrid'] else 0}|{t['p_threads']}|{p_hex}|{e_hex}|{t['desc']}|{t['llama_cpu_flags']}"
+        if "--include-affinity" in sys.argv[2:]:
+            output += f"|{mask(CURRENT) or 0}"
+        print(output)
     elif sys.argv[1:2] == ["--watch"]:
         watch(int(sys.argv[2]), sys.argv[3])
     elif sys.argv[1:2] == ["--recover"]:

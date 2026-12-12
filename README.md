@@ -9,6 +9,12 @@ Double-click `qidong.bat`, then walk through the interactive wizard (Model → C
 
 ---
 
+## Chat and drawing on one GPU
+
+Press **C** in the main menu or running model console to open ComfyUI. The [local workspace](http://127.0.0.1:8080/workspace.html) keeps chat and drawing in separate tabs. Set `COMFYUI_HOME` to your portable installation, or put it under `ComfyUI_windows_portable`.
+
+**G** enables optional GPU handoff after installing both patches. Drawing waits for the current reply. **U** requests unloading from the console. After 15 idle minutes the model sleeps until the next chat request. Standard mode remains the default. See the [setup guide and source notices](extensions/README.md).
+
 ## Key Features
 
 | Module | Capabilities |

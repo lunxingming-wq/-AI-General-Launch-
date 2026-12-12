@@ -146,6 +146,7 @@ def service_address_lines(ep, public_url=None):
     lines = [
         "[Service Endpoints (Web UI & OpenAI API)]",
         " * Local PC Web UI       : http://127.0.0.1:8080",
+        " * Chat / Drawing        : http://127.0.0.1:8080/workspace.html",
         f" * LAN (Phone / Tablet)  : http://{ep['lan']}:8080",
     ]
     if ep.get("tailscale"):

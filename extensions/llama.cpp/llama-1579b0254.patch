@@ -1,0 +1,248 @@
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1444,7 +1444,31 @@
+     return buft_list;
+ }
+ 
++// Optional inter-process GPU lease. Sharing ownership inside a process also covers draft models.
++#include <windows.h>
++#include <memory>
++#include <mutex>
++#include <stdexcept>
++std::shared_ptr<void> qidong_gpu_lease() {
++    const wchar_t * path = _wgetenv(L"QIDONG_GPU_LEASE");
++    if (!path || !*path) return {};
++    static std::mutex mutex;
++    static std::weak_ptr<void> current;
++    std::lock_guard<std::mutex> guard(mutex);
++    if (auto lease = current.lock()) return lease;
++    HANDLE fd = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
++            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (fd == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open qidong GPU lease");
++    std::shared_ptr<void> lease(fd, [](void * h) { CloseHandle(h); });
++    OVERLAPPED at = {};
++    if (!LockFileEx(fd, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &at))
++        throw std::runtime_error("Cannot acquire qidong GPU lease");
++    current = lease;
++    return lease;
++}
++
+ struct llama_model::impl {
++    std::shared_ptr<void> gpu_lease;
+     impl() = default;
+     ~impl() = default;
+ 
+@@ -1546,6 +1570,7 @@
+ }
+ 
+ llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
++    if (!params.vocab_only && !params.no_alloc) pimpl->gpu_lease = qidong_gpu_lease();
+     if (params.tensor_split != nullptr) {
+         // llama_model_params stores tensor_split as a borrowed pointer, but the model
+         // may need it later for tensor-parallel KV-cache split metadata.
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -313,9 +313,12 @@
+ }
+ 
+ // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
++std::shared_ptr<void> qidong_gpu_lease();
++
+ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
+         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+     try {
++        auto gpu_lease = !params.vocab_only && !params.no_alloc ? qidong_gpu_lease() : nullptr;
+         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
+             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+ 
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -10,6 +10,9 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <windows.h>
++#include <filesystem>
++#include <fstream>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -704,6 +707,8 @@
+             }
+         }
+ 
++        if (!no_alloc) restore_profile();
++
+         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
+         for (device & d : devices) {
+             if (d.buf) {
+@@ -772,7 +777,127 @@
+         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
+     }
+ 
++    struct hot_expert { int32_t layer, expert; float score; };
++    std::filesystem::path profile;
++    int64_t last_checkpoint = 0;
++
++    void save_profile() const noexcept {
++        if (profile.empty() || stats_small.hits + stats_small.misses == 0) return;
++        try {
++            std::vector<hot_expert> hot;
++            for (const group & g : groups) {
++                const auto & cache = g.lru;
++                for (int32_t key : cache.key_of) {
++                    if (key < 0) continue;
++                    const int32_t il = cache.key_layer(key);
++                    const float score = cache.decayed_crf(il, key);
++                    if (score > 0) hot.push_back({il, cache.key_expert(key), score});
++                }
++            }
++            if (hot.empty()) return;
++            std::sort(hot.begin(), hot.end(), [](const auto & a, const auto & b) { return a.score > b.score; });
++            auto tmp = profile;
++            tmp += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
++            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++            const uint32_t header[] = {0x31504851u, (uint32_t) layers.size(), (uint32_t) hot.size()};
++            out.write((const char *) header, sizeof(header));
++            out.write((const char *) hot.data(), hot.size() * sizeof(hot_expert));
++            out.close();
++            if (!out || !MoveFileExW(tmp.c_str(), profile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
++                DeleteFileW(tmp.c_str());
++                LLAMA_LOG_WARN("qidong: could not save hot expert list\n");
++            }
++        } catch (const std::exception & e) { LLAMA_LOG_WARN("qidong: %s\n", e.what()); }
++    }
++
++    void restore_profile() {
++        const wchar_t * path = _wgetenv(L"QIDONG_EXPERT_PROFILE");
++        if (!path || !*path) return;
++        profile = path;
++        std::ifstream in(profile, std::ios::binary);
++        if (!in) return;
++        uint32_t header[3] = {};
++        size_t max_entries = 0;
++        for (const group & g : groups) max_entries += g.layers.size() * g.ref[0]->ne[2];
++        if (!in.read((char *) header, sizeof(header)) || header[0] != 0x31504851u ||
++                header[1] != layers.size() || !header[2] || header[2] > max_entries) return;
++        std::vector<hot_expert> hot(header[2]);
++        if (!in.read((char *) hot.data(), hot.size() * sizeof(hot_expert)) || in.peek() != EOF) return;
++        // Validate the whole file before touching any slot map. Files from larger budgets can be reused.
++        for (const auto & h : hot) {
++            if (h.layer < 0 || (size_t) h.layer >= layers.size() || h.expert < 0 ||
++                    !std::isfinite(h.score) || h.score <= 0 || h.score > 1024) return;
++            const int ig = layers[h.layer].ig;
++            if (ig >= 0 && h.expert >= groups[ig].ref[0]->ne[2]) return;
++        }
++        const int64_t start = ggml_time_ms();
++        std::vector<std::vector<hot_expert>> selected(layers.size());
++        std::vector<int> counts(groups.size(), 0);
++        for (const auto & h : hot) {
++            const int ig = layers[h.layer].ig;
++            if (ig >= 0 && counts[ig] < groups[ig].n_slots) {
++                selected[h.layer].push_back(h);
++                ++counts[ig];
++            }
++        }
++        size_t restored = 0;
++        for (size_t il = 0; il < layers.size(); ++il) {
++            auto & list = selected[il];
++            if (list.empty()) continue;
++            layer & l = layers[il];
++            group & g = groups[l.ig];
++            auto & c = g.lru;
++            std::sort(list.begin(), list.end(), [](const auto & a, const auto & b) { return a.expert < b.expert; });
++            fills.clear();
++            for (const auto & h : list) {
++                if (c.slot_map[il][h.expert] < c.n_slots) continue;
++                const int slot = c.n_filled++, key = c.make_key((int)il, h.expert);
++                c.slot_map[il][h.expert] = slot;
++                c.key_of[slot] = key;
++                c.last_use[key] = c.clock[il];
++                c.crf[key] = std::max(1.f, h.score);
++                c.move(slot, c.class_of(key));
++                fills.push_back({h.expert, slot});
++            }
++            upload_fills(devices[g.id].backend, l, g);
++            restored += fills.size();
++        }
++        for (auto & d : devices) if (d.buf) ggml_backend_synchronize(d.backend);
++        std::fprintf(stderr, "[qidong] Restored %zu hot experts in %lld ms\n", restored, (long long)(ggml_time_ms()-start));
++        std::fflush(stderr);
++    }
++
++    size_t upload_fills(ggml_backend_t backend, layer & l, group & g) {
++        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
++        size_t bytes = 0;
++        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++            const ggml_tensor * w    = l.experts[ip];
++            ggml_tensor       * bank = g.banks[ip];
++            const size_t expert_size = w->nb[2];
++            for (size_t i = 0; i < fills.size();) {
++                size_t n = 1;
++                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
++                    n++;
++                }
++                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
++                bytes += n*expert_size;
++                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
++                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
++                        const int64_t rows = g.scale_rows[ip][k];
++                        const size_t scale_size = rows*sizeof(float);
++                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
++                        bytes += n*scale_size;
++                    }
++                }
++                i += n;
++            }
++        }
++
++        return bytes;
++    }
++
+     ~impl() {
++        save_profile();
+         log_stats();
+         if (trace != nullptr) {
+             fclose(trace);
+@@ -933,36 +1058,17 @@
+             }
+         }
+ 
+-        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+-        size_t bytes = 0;
+-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+-            const ggml_tensor * w    = l.experts[ip];
+-            ggml_tensor       * bank = g.banks[ip];
+-            const size_t expert_size = w->nb[2];
+-            for (size_t i = 0; i < fills.size();) {
+-                size_t n = 1;
+-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+-                    n++;
+-                }
+-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+-                bytes += n*expert_size;
+-                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+-                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+-                        const int64_t rows = g.scale_rows[ip][k];
+-                        const size_t scale_size = rows*sizeof(float);
+-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+-                        bytes += n*scale_size;
+-                    }
+-                }
+-                i += n;
+-            }
+-        }
++        const size_t bytes = upload_fills(backend, l, g);
+ 
+         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+         st.hits   += n_hit;
+         st.misses += fills.size() + cpu.size();
+         st.cpu    += cpu.size();
+         st.bytes  += bytes;
++        if (!profile.empty() && il == groups.front().layers.front() && ggml_time_ms() - last_checkpoint >= 30000) {
++            if (last_checkpoint) save_profile();
++            last_checkpoint = ggml_time_ms();
++        }
+ 
+         // the next copy synchronizes the backend before it changes the slot map again
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));

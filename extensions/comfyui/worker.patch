@@ -1,0 +1,72 @@
+diff --git a/main.py b/main.py
+index dc484c7eb..962ffeb23 100644
+--- a/main.py
++++ b/main.py
+@@ -19,6 +19,7 @@ import time
+ from comfy.cli_args import enables_dynamic_vram
+ from app import governance
+ from app import product_tips
++from qidong_drawing import DrawingLease
+ from app.logger import setup_logger
+ console_log_level = get_console_log_level(args.verbose)
+ file_log_outputs = get_file_log_outputs(args.verbose)
+@@ -359,6 +360,7 @@ def prompt_worker(q, server_instance, asset_manager):
+     need_gc = False
+     gc_collect_interval = 10.0
+     background_scan_paused = False
++    lease = DrawingLease(not args.cpu and os.environ.get("QIDONG_GPU_HANDOFF", "1") != "0")
+ 
+     while True:
+         try:
+@@ -366,6 +368,9 @@ def prompt_worker(q, server_instance, asset_manager):
+             if need_gc:
+                 timeout = max(gc_collect_interval - (current_time - last_gc_collect), 0.0)
+ 
++            delay = lease.idle_delay()
++            if delay is not None:
++                timeout = min(timeout, delay)
+             queue_item = q.get(timeout=timeout)
+             if queue_item is not None:
+                 item, item_id = queue_item
+@@ -381,7 +386,9 @@ def prompt_worker(q, server_instance, asset_manager):
+ 
+                 asset_manager.pause_background_scan()
+                 background_scan_paused = True
++                lease.acquire()
+                 e.execute(item[2], prompt_id, extra_data, item[4])
++                lease.finished = time.monotonic()
+ 
+                 need_gc = True
+ 
+@@ -414,6 +421,9 @@ def prompt_worker(q, server_instance, asset_manager):
+                     logging.info(job_hint)
+ 
+             flags = q.get_flags()
++            release = queue_item is None and lease.idle_delay() == 0
++            if release:
++                flags.update(unload_models=True, free_memory=True)
+             free_memory = flags.get("free_memory", False)
+ 
+             if flags.get("unload_models", free_memory):
+@@ -434,6 +444,8 @@ def prompt_worker(q, server_instance, asset_manager):
+                     last_gc_collect = current_time
+                     need_gc = False
+                     hook_breaker_ac10a0.restore_functions()
++                    if release:
++                        lease.release()
+ 
+                     asset_manager.queue_output_scan()
+                     asset_manager.resume_background_scan()
+@@ -441,6 +453,12 @@ def prompt_worker(q, server_instance, asset_manager):
+         # BaseException is deliberate. This runs on the worker thread, so Ctrl-C lands in
+         # the main thread instead, and resume only flips the seeder's pause state.
+         except BaseException:
++            if lease.file is not None:
++                comfy.model_management.unload_all_models()
++                e.reset()
++                gc.collect()
++                comfy.model_management.soft_empty_cache()
++                lease.release()
+             if background_scan_paused:
+                 try:
+                     asset_manager.resume_background_scan()

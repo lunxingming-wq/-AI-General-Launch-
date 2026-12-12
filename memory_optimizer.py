@@ -50,8 +50,9 @@ def get_state_file(pid: int) -> str:
     return os.path.join(TARGET_DIR, f".optimizer_state.{pid}.json")
 
 
-def find_child_pids(parent_pid: int, target_name: str = "llama-server.exe") -> List[int]:
+def find_child_pids(parent_pid: int, target_name: str = "llama-server.exe", *other_names: str) -> List[int]:
     """Find child PIDs owned strictly by parent_pid to avoid killing unrelated instances."""
+    names = {name.lower() for name in (target_name, *other_names)}
     TH32CS_SNAPPROCESS = 0x00000002
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
@@ -79,7 +80,7 @@ def find_child_pids(parent_pid: int, target_name: str = "llama-server.exe") -> L
         pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
         if k32.Process32FirstW(snap, ctypes.byref(pe)):
             while True:
-                if int(pe.th32ParentProcessID) == int(parent_pid) and pe.szExeFile.lower() == target_name.lower():
+                if int(pe.th32ParentProcessID) == int(parent_pid) and pe.szExeFile.lower() in names:
                     pids.append(int(pe.th32ProcessID))
                 if not k32.Process32NextW(snap, ctypes.byref(pe)):
                     break
@@ -884,7 +885,7 @@ def run_guardian(parent_pid: int, wp_path: str):
         if not os.path.exists(state_file):
             break
 
-        for cpid in find_child_pids(parent_pid, "llama-server.exe"):
+        for cpid in find_child_pids(parent_pid, "llama-server.exe", "llama-server-idle.exe"):
             tracked_pids.add(cpid)
 
         if not is_pid_alive(parent_pid):
